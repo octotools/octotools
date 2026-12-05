@@ -1,0 +1,7 @@
+# Minimal dependencies for this tool and the inherited BaseTool imports.
+webrouter>=0.17
+openai==1.75.0
+diskcache-community>=5.8.3
+platformdirs==4.3.6
+tenacity==9.0.0
+python-dotenv==1.0.1
