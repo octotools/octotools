@@ -1,11 +1,16 @@
+import json
 import os
 import requests
 from typing import List, Dict, Any, Optional
+from urllib.parse import urlsplit
 
 from octotools.tools.base import BaseTool
 
 from dotenv import load_dotenv
 load_dotenv()
+
+_SEARCH_URL = "https://api.tapline.sh/v1/brave-search/search"
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class Tapline_Search_Tool(BaseTool):
@@ -19,8 +24,8 @@ class Tapline_Search_Tool(BaseTool):
             tool_description="A tool that performs web searches through the Tapline API (Brave Search results) and returns the title, link, and snippet of each result. Supports country targeting and recency filtering.",
             tool_version="1.0.0",
             input_types={
-                "query": "str - The search query to be used for the web search.",
-                "num_results": "int - The number of search results to return (default: 10, max: 20).",
+                "query": "str - Nonempty search query, at most 400 characters.",
+                "num_results": "int - The number of search results to return, 1 to 20 (default: 10).",
                 "country": "str - Optional two-letter country code for localized results, e.g. 'us', 'gb', 'de' (default: None).",
                 "time_range": "str - Optional recency filter: 'day', 'week', 'month', or 'year' (default: None).",
             },
@@ -37,7 +42,6 @@ class Tapline_Search_Tool(BaseTool):
             ],
         )
         self.api_key = os.getenv("TAPLINE_API_KEY")  # Ref: https://tapline.sh
-        self.base_url = "https://api.tapline.sh/v1/brave-search/search"
 
     def execute(
         self,
@@ -58,12 +62,24 @@ class Tapline_Search_Tool(BaseTool):
         Returns:
             List[Dict[str, Any]]: A list of dictionaries containing search result information.
         """
-        if not self.api_key:
-            return [{"error": "Tapline API key is not set. Please set the TAPLINE_API_KEY environment variable."}]
+        if (
+            not isinstance(self.api_key, str)
+            or not self.api_key
+            or (self.api_key.startswith("<") and self.api_key.endswith(">"))
+            or any(not 33 <= ord(char) <= 126 for char in self.api_key)
+        ):
+            return [{"error": "Set a valid TAPLINE_API_KEY environment variable."}]
+        if not isinstance(query, str) or not query.strip() or len(query) > 400:
+            return [{"error": "query must contain 1 to 400 characters."}]
+        if type(num_results) is not int or not 1 <= num_results <= 20:
+            return [{"error": "num_results must be an integer between 1 and 20."}]
+        if country is not None and (
+            not isinstance(country, str) or len(country) != 2 or not country.isascii() or not country.isalpha()
+        ):
+            return [{"error": "country must be a two-letter country code, e.g. 'us'."}]
         if time_range is not None and time_range not in self.TIME_RANGES:
-            return [{"error": f"Invalid time_range '{time_range}'. Use one of: {', '.join(self.TIME_RANGES)}."}]
+            return [{"error": f"time_range must be one of: {', '.join(self.TIME_RANGES)}."}]
 
-        num_results = max(1, min(int(num_results), 20))
         params = {"query": query}
         if country:
             params["country"] = country.lower()
@@ -72,31 +88,59 @@ class Tapline_Search_Tool(BaseTool):
         headers = {"X-API-Key": self.api_key, "User-Agent": "octotools-tapline-search"}
 
         try:
-            response = requests.get(self.base_url, params=params, headers=headers, timeout=30)
-            data = response.json()
-            if response.status_code != 200:
-                detail = data.get("message") if isinstance(data, dict) else None
-                return [{"error": f"Tapline API error (HTTP {response.status_code}): {detail or response.reason}"}]
+            with requests.get(
+                _SEARCH_URL,
+                params=params,
+                headers=headers,
+                timeout=30,
+                allow_redirects=False,
+                stream=True,
+            ) as response:
+                if response.status_code != 200:
+                    guidance = {
+                        401: " Check your Tapline API key.",
+                        402: " Check your Tapline credits.",
+                        403: " Check your Tapline account access.",
+                        429: " Try again later after the rate limit resets.",
+                    }.get(response.status_code, "")
+                    return [{"error": f"Tapline search failed (HTTP {response.status_code}).{guidance}"}]
+                body = bytearray()
+                for chunk in response.iter_content(chunk_size=16384):
+                    body.extend(chunk)
+                    if len(body) > _MAX_RESPONSE_BYTES:
+                        return [{"error": "Tapline search response exceeded 2 MiB."}]
+                output = self._results(json.loads(body), num_results)
+        except Exception:
+            return [{"error": "Tapline search failed or returned invalid data."}]
 
-            output = []
-            for item in data.get("results") or []:
-                result = {
-                    "title": item.get("title", ""),
-                    "link": item.get("url", ""),
-                    "snippet": item.get("description") or "",
-                }
-                if item.get("published_at"):
-                    result["published_date"] = item["published_at"]
-                output.append(result)
-                if len(output) >= num_results:
-                    break
+        if not output:
+            return [{"error": "No results found."}]
+        return output
 
-            if not output:
-                return [{"error": "No results found."}]
-            return output
-
-        except Exception as e:
-            return [{"error": f"An error occurred: {str(e)}"}]
+    @staticmethod
+    def _results(data, limit):
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise ValueError("Invalid Tapline response")
+        output = []
+        for item in data["results"][:limit]:
+            if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+                raise ValueError("Invalid Tapline result")
+            url = item.get("url")
+            if (
+                not isinstance(url, str)
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)
+                or urlsplit(url).scheme not in ("http", "https")
+                or not urlsplit(url).hostname
+            ):
+                raise ValueError("Invalid Tapline URL")
+            description = item.get("description")
+            if description is not None and not isinstance(description, str):
+                raise ValueError("Invalid Tapline description")
+            result = {"title": item["title"], "link": url, "snippet": description or ""}
+            if isinstance(item.get("published_at"), str):
+                result["published_date"] = item["published_at"]
+            output.append(result)
+        return output
 
     def get_metadata(self):
         """
