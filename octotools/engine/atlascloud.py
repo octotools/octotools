@@ -3,8 +3,10 @@ import json
 import os
 from typing import List, Union
 
+import openai
 import platformdirs
 from openai import OpenAI
+from pydantic import BaseModel
 
 from .base import CachedEngine, EngineLM
 
@@ -31,6 +33,10 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
             )
 
         self.model_string = model_string.removeprefix("atlascloud/")
+        self.base_url = os.getenv("ATLASCLOUD_API_BASE") or ATLASCLOUD_DEFAULT_BASE_URL
+        # Flipped to True the first time the endpoint rejects a JSON-schema
+        # response_format for this model; later calls go straight to plain text.
+        self._structured_unsupported = False
         self.system_prompt = system_prompt
         self.is_multimodal = is_multimodal
         self.use_cache = use_cache
@@ -46,10 +52,38 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
 
         self.client = OpenAI(
             api_key=api_key,
-            base_url=os.getenv("ATLASCLOUD_API_BASE")
-            or ATLASCLOUD_DEFAULT_BASE_URL,
+            base_url=self.base_url,
             max_retries=0,
             **kwargs,
+        )
+
+    @staticmethod
+    def _is_pydantic_format(response_format) -> bool:
+        return isinstance(response_format, type) and issubclass(response_format, BaseModel)
+
+    def _cache_key(self, sys_prompt, content, temperature, max_tokens, top_p,
+                   response_format, extra):
+        """Every input that can change the answer must be part of the key."""
+        if response_format is None:
+            schema = None
+        elif self._is_pydantic_format(response_format):
+            schema = response_format.model_json_schema()
+        else:
+            schema = response_format
+        return json.dumps(
+            {
+                "base_url": self.base_url,
+                "model": self.model_string,
+                "system": sys_prompt,
+                "content": content,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "top_p": top_p,
+                "response_format": schema,
+                "extra": extra,
+            },
+            sort_keys=True,
+            default=str,
         )
 
     def generate(
@@ -59,6 +93,7 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
         temperature=0,
         max_tokens=4000,
         top_p=0.99,
+        response_format=None,
         **kwargs,
     ):
         if isinstance(content, list):
@@ -71,13 +106,18 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
             raise ValueError(f"Unsupported input type: {type(content)}")
 
         sys_prompt = system_prompt or self.system_prompt
-        cache_key = sys_prompt + json.dumps(content, sort_keys=True)
+        pydantic_format = self._is_pydantic_format(response_format)
+        cache_key = self._cache_key(
+            sys_prompt, content, temperature, max_tokens, top_p, response_format, kwargs
+        )
         if self.use_cache:
             cached = self._check_cache(cache_key)
             if cached is not None:
-                return cached
+                if pydantic_format and isinstance(cached, dict) and "parsed" in cached:
+                    return response_format.model_validate_json(cached["parsed"])
+                return cached["text"] if isinstance(cached, dict) else cached
 
-        response = self.client.chat.completions.create(
+        params = dict(
             model=self.model_string,
             messages=[
                 {"role": "system", "content": sys_prompt},
@@ -88,11 +128,34 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
             top_p=top_p,
             **kwargs,
         )
-        response_text = response.choices[0].message.content
 
-        if self.use_cache:
-            self._save_cache(cache_key, response_text)
-        return response_text
+        result = None
+        if pydantic_format and not self._structured_unsupported:
+            result = self._try_parse(params, response_format)
+        if result is not None:
+            to_cache = {"parsed": result.model_dump_json()}
+        else:
+            # Text fallback (also used for non-Pydantic formats, which callers
+            # parse themselves): plain completion without response_format.
+            result = self.client.chat.completions.create(**params).choices[0].message.content
+            to_cache = {"text": result}
+
+        if self.use_cache and result is not None:
+            self._save_cache(cache_key, to_cache)
+        return result
+
+    def _try_parse(self, params, response_format):
+        """Structured output via ``parse``; None means use the text fallback."""
+        try:
+            response = self.client.beta.chat.completions.parse(
+                response_format=response_format, **params
+            )
+        except (openai.BadRequestError, openai.UnprocessableEntityError):
+            self._structured_unsupported = True
+            return None
+        except (openai.LengthFinishReasonError, openai.ContentFilterFinishReasonError):
+            return None
+        return response.choices[0].message.parsed
 
     @staticmethod
     def _format_content(content: List[Union[str, bytes]]) -> List[dict]:
