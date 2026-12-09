@@ -7,18 +7,25 @@ from octotools.tools.base import BaseTool
 from dotenv import load_dotenv
 load_dotenv()
 
+_SEARCH_URL = "https://api.outcrawl.ai/v1/search"
+_MAX_RESULTS = 20
+
 
 class Outcrawl_Search_Tool(BaseTool):
+    """Optional web search through Outcrawl. Loaded only when named in enabled_tools."""
+
+    load_with_all = False
+
     def __init__(self):
         super().__init__(
             tool_name="Outcrawl_Search_Tool",
             tool_description="A tool that performs web searches through the Outcrawl API and returns the title, link, and snippet of each result.",
             tool_version="1.0.0",
             input_types={
-                "query": "str - The search query to be used for the web search.",
-                "num_results": "int - The number of search results to return (default: 10, max: 20).",
+                "query": "str - Nonempty search query.",
+                "num_results": f"int - Number of results, 1 to {_MAX_RESULTS} (default: 10).",
             },
-            output_type="list - A list of dictionaries containing search result information.",
+            output_type="list - Search results with title, link and snippet; failures have an error field.",
             demo_commands=[
                 {
                     "command": 'execution = tool.execute(query="Python programming")',
@@ -31,60 +38,79 @@ class Outcrawl_Search_Tool(BaseTool):
             ],
         )
         self.api_key = os.getenv("OUTCRAWL_API_KEY")  # Ref: https://outcrawl.ai
-        self.base_url = "https://api.outcrawl.ai/v1/search"
 
     def execute(self, query: str, num_results: int = 10) -> List[Dict[str, Any]]:
         """
         Executes a web search through Outcrawl based on the provided query.
 
+        Inputs are validated on every call before any request is made. Failures
+        return a fixed error dictionary and never raise, so later calls in the
+        same batch still run.
+
         Parameters:
             query (str): The search query.
-            num_results (int): The number of search results to return (default: 10, max: 20).
+            num_results (int): The number of search results to return (1 to 20, default: 10).
 
         Returns:
-            List[Dict[str, Any]]: A list of dictionaries containing search result information.
+            List[Dict[str, Any]]: Search results, or a single dictionary with an error field.
         """
-        if not self.api_key:
-            return [{"error": "Outcrawl API key is not set. Please set the OUTCRAWL_API_KEY environment variable."}]
-
-        num_results = max(1, min(int(num_results), 20))
-        payload = {"query": query, "limit": num_results}
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "octotools",
-        }
+        if (
+            not isinstance(self.api_key, str)
+            or not self.api_key
+            or (self.api_key.startswith("<") and self.api_key.endswith(">"))
+            or any(not 33 <= ord(char) <= 126 for char in self.api_key)
+        ):
+            return [{"error": "Set a valid OUTCRAWL_API_KEY environment variable."}]
+        if not isinstance(query, str) or not query.strip():
+            return [{"error": "query must be a nonempty string."}]
+        if type(num_results) is not int or not 1 <= num_results <= _MAX_RESULTS:
+            return [{"error": f"num_results must be an integer between 1 and {_MAX_RESULTS}."}]
 
         try:
-            response = requests.post(self.base_url, json=payload, headers=headers, timeout=30)
+            response = requests.post(
+                _SEARCH_URL,
+                json={"query": query, "limit": num_results},
+                headers={
+                    "Authorization": "Bearer " + self.api_key,
+                    "Content-Type": "application/json",
+                    "User-Agent": "octotools",
+                },
+                timeout=30,
+                allow_redirects=False,
+            )
             if response.status_code != 200:
-                try:
-                    data = response.json()
-                except ValueError:
-                    data = None
-                detail = data.get("error") if isinstance(data, dict) else None
-                return [{"error": f"Outcrawl API error (HTTP {response.status_code}): {detail or response.reason}"}]
-            data = response.json()
+                guidance = {
+                    401: " Check your Outcrawl API key.",
+                    402: " Check your Outcrawl credits.",
+                    403: " Check your Outcrawl account access.",
+                    429: " Try again later after the rate limit resets.",
+                }.get(response.status_code, "")
+                return [{"error": f"Outcrawl search failed (HTTP {response.status_code}).{guidance}"}]
+            return self._results(response.json(), num_results)
+        except Exception:
+            return [{"error": "Outcrawl search failed or returned invalid data."}]
 
-            output = []
-            for item in data.get("hits") or []:
-                link = item.get("url") or ""
-                if not link.startswith(("http://", "https://")):
-                    continue
-                output.append({
-                    "title": item.get("title", ""),
-                    "link": link,
-                    "snippet": item.get("snippet", ""),
-                })
-                if len(output) >= num_results:
-                    break
-
-            if not output:
-                return [{"error": "No results found."}]
-            return output
-
-        except Exception as e:
-            return [{"error": f"An error occurred: {str(e)}"}]
+    @staticmethod
+    def _results(data, limit):
+        if not isinstance(data, dict) or not isinstance(data.get("hits") or [], list):
+            raise ValueError("Invalid Outcrawl response")
+        output = []
+        for item in data.get("hits") or []:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid Outcrawl result")
+            link = item.get("url")
+            if not isinstance(link, str) or not link.startswith(("http://", "https://")):
+                continue
+            title = item.get("title") or ""
+            snippet = item.get("snippet") or ""
+            if not isinstance(title, str) or not isinstance(snippet, str):
+                raise ValueError("Invalid Outcrawl result")
+            output.append({"title": title, "link": link, "snippet": snippet})
+            if len(output) >= limit:
+                break
+        if not output:
+            return [{"error": "No results found."}]
+        return output
 
     def get_metadata(self):
         """
