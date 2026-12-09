@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx
+import openai
 from pydantic import BaseModel
 
 from octotools.engine.atlascloud import ChatAtlasCloud
@@ -187,6 +188,95 @@ class AtlasCacheTests(unittest.TestCase):
     def test_factory_routes_atlascloud_prefix(self):
         with patch.dict(os.environ, {"ATLASCLOUD_API_KEY": "k"}):
             self.assertIsInstance(create_llm_engine("atlascloud/x/y"), ChatAtlasCloud)
+
+
+
+class ScriptedAtlasServer:
+    """Replies from a fixed script and serves a /models catalog entry."""
+
+    def __init__(self, replies, structured_in_catalog=True):
+        self.replies = list(replies)
+        self.structured_in_catalog = structured_in_catalog
+        self.bodies = []
+        self.catalog_requests = 0
+
+    def __call__(self, request):
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            self.catalog_requests += 1
+            params = {"max_tokens": {"type": "integer"}}
+            if self.structured_in_catalog:
+                params["structured_outputs"] = {"type": "boolean"}
+            return httpx.Response(200, json={"object": "list", "data": [{
+                "id": "m", "object": "model", "created": 0, "owned_by": "atlas",
+                "output_modalities": [{"type": "text", "supported_parameters": params}],
+            }]})
+        self.bodies.append(json.loads(request.content))
+        reply = self.replies.pop(0)
+        if isinstance(reply, int):
+            # Atlas Cloud's real body for both a bad max_tokens and an
+            # unsupported response_format.
+            return httpx.Response(reply, json={"code": reply, "msg": "invalid request params"})
+        finish_reason, message = reply
+        return httpx.Response(200, json={
+            "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{"index": 0, "finish_reason": finish_reason,
+                         "message": {"role": "assistant", **message}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+
+OK_JSON = ("stop", {"content": json.dumps({"value": "v"})})
+
+
+class AtlasStructuredFallbackTests(unittest.TestCase):
+    def engine(self, server):
+        with patch.dict(os.environ, {"ATLASCLOUD_API_KEY": "k"}):
+            return ChatAtlasCloud(model_string="atlascloud/m",
+                                  http_client=httpx.Client(transport=httpx.MockTransport(server)))
+
+    def test_invalid_max_tokens_is_raised_once_and_keeps_structured_output(self):
+        server = ScriptedAtlasServer([400, OK_JSON], structured_in_catalog=True)
+        engine = self.engine(server)
+        with self.assertRaises(openai.BadRequestError):
+            engine.generate("q", max_tokens=10**9, response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)  # the invalid request is not resent
+        self.assertEqual(engine.generate("q", response_format=Answer), Answer(value="v"))
+        self.assertIn("response_format", server.bodies[-1])  # structured output still on
+
+    def test_generic_400_falls_back_when_catalog_has_no_structured_output(self):
+        server = ScriptedAtlasServer([400, ("stop", {"content": "v"}), ("stop", {"content": "w"})],
+                                     structured_in_catalog=False)
+        engine = self.engine(server)
+        self.assertEqual(engine.generate("q", response_format=Answer), "v")
+        self.assertEqual(engine.generate("q2", response_format=Answer), "w")
+        self.assertEqual(["response_format" in b for b in server.bodies], [True, False, False])
+        self.assertEqual(server.catalog_requests, 1)
+
+    def test_explicit_response_format_error_falls_back_without_catalog(self):
+        server = FakeAtlasServer(structured=False)
+        engine = self.engine(server)
+        self.assertEqual(engine.generate("x", response_format=Answer), "Paris")
+        self.assertEqual(["response_format" in b for b in server.bodies], [True, False])
+
+    def test_length_stop_is_raised_without_second_request(self):
+        server = ScriptedAtlasServer([("length", {"content": '{"val'})])
+        engine = self.engine(server)
+        with self.assertRaises(openai.LengthFinishReasonError):
+            engine.generate("q", response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)
+
+    def test_content_filter_stop_is_raised_without_second_request(self):
+        server = ScriptedAtlasServer([("content_filter", {"content": ""})])
+        engine = self.engine(server)
+        with self.assertRaises(openai.ContentFilterFinishReasonError):
+            engine.generate("q", response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)
+
+    def test_refusal_is_returned_without_second_request(self):
+        server = ScriptedAtlasServer([("stop", {"content": None, "refusal": "I can't help with that."})])
+        engine = self.engine(server)
+        self.assertEqual(engine.generate("q", response_format=Answer), "I can't help with that.")
+        self.assertEqual(len(server.bodies), 1)
 
 
 if __name__ == "__main__":

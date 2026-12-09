@@ -132,6 +132,8 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
         result = None
         if pydantic_format and not self._structured_unsupported:
             result = self._try_parse(params, response_format)
+        if isinstance(result, str):
+            return result  # refusal: surface it as-is, do not generate again or cache
         if result is not None:
             to_cache = {"parsed": result.model_dump_json()}
         else:
@@ -145,17 +147,57 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
         return result
 
     def _try_parse(self, params, response_format):
-        """Structured output via ``parse``; None means use the text fallback."""
+        """Structured output via ``parse``.
+
+        Returns the parsed model, the refusal text, or None when the endpoint
+        explicitly rejected ``response_format`` (the caller then uses the text
+        path). Any other error -- an invalid ``max_tokens``, a length or
+        content-filter stop -- is raised unchanged so it is not hidden behind a
+        second generation request.
+        """
         try:
             response = self.client.beta.chat.completions.parse(
                 response_format=response_format, **params
             )
-        except (openai.BadRequestError, openai.UnprocessableEntityError):
+        except (openai.BadRequestError, openai.UnprocessableEntityError) as err:
+            if not self._rejects_response_format(err):
+                raise
             self._structured_unsupported = True
             return None
-        except (openai.LengthFinishReasonError, openai.ContentFilterFinishReasonError):
-            return None
-        return response.choices[0].message.parsed
+        message = response.choices[0].message
+        if message.refusal:
+            return message.refusal
+        return message.parsed
+
+    def _rejects_response_format(self, err) -> bool:
+        """True only if this 400/422 is the endpoint refusing response_format."""
+        detail = " ".join(
+            str(part)
+            for part in (getattr(err, "param", None), getattr(err, "message", None), err.body)
+            if part
+        ).lower()
+        if any(word in detail for word in ("response_format", "json_schema", "structured output")):
+            return True
+        # Atlas Cloud answers both an unsupported response_format and an invalid
+        # parameter with the same generic "invalid request params" body, so ask
+        # the model catalog whether this model supports structured output.
+        return self._catalog_structured_support() is False
+
+    def _catalog_structured_support(self):
+        """``structured_outputs`` flag from /models (None if unknown)."""
+        if not hasattr(self, "_catalog_structured"):
+            self._catalog_structured = None
+            try:
+                for model in self.client.models.list():
+                    if model.id != self.model_string:
+                        continue
+                    outputs = getattr(model, "output_modalities", None) or []
+                    params = (outputs[0] or {}).get("supported_parameters", {}) if outputs else {}
+                    self._catalog_structured = "structured_outputs" in params
+                    break
+            except Exception:
+                pass
+        return self._catalog_structured
 
     @staticmethod
     def _format_content(content: List[Union[str, bytes]]) -> List[dict]:
