@@ -36,7 +36,7 @@ pages = tool.execute(urls=["https://docs.python.org/3/"])
 ```
 
 Supply either `query` (with optional `num_results`, up to 20, and `site`) or
-`urls` (up to 10). Search results have `title`, `link` and `snippet` keys, like
+`urls` (up to 10 public pages). Search results have `title`, `link` and `snippet` keys, like
 `Google_Search_Tool`, plus `published_date` when the backend has one. Page
 results have `title`, `link` and `content` (cut to 10,000 characters); a page
 that could not be read comes back as `link` and `error`.
@@ -46,7 +46,14 @@ provider keys from the process environment or a `.env` file and never sends a
 billed request on your behalf. Keyless results may lack a publish date.
 
 What is sent: the search query and site filter, or the page URLs, only when the
-tool is enabled and called.
+tool is enabled and called. These go to external search and page-reading
+services, and a call that falls back may reach more than one of them. Before
+reading, the tool checks the whole `urls` list and sends nothing if any URL is
+not `http` or `https`, has embedded credentials (`user:pass@`), or names
+`localhost` or a local, private or otherwise non-public IP address literal. It
+removes `#fragment`s. The rest of each URL, including its path and query string,
+is shared with those services, so do not pass URLs that carry tokens or other
+secrets.
 
 Run the offline tests from the repository root:
 

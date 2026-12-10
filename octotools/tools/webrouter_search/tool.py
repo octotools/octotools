@@ -1,6 +1,47 @@
+import ipaddress
+import socket
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from octotools.tools.base import BaseTool
+
+
+def _address_literal(host):
+    """Return the IP address a host literal names, or None for a domain name."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        # Also catch shorthand IPv4 forms such as 127.1, 0x7f.0.0.1 or 2130706433.
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
+def _public_url(url):
+    """Return the URL without its fragment, or raise ValueError if it must not be sent."""
+    if not isinstance(url, str):
+        raise ValueError(f"URL must be a string: {url!r}")
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").rstrip(".").lower()
+        parts.port  # Raises ValueError for an invalid port.
+    except ValueError as exc:
+        raise ValueError(f"Invalid URL {url!r}: {exc}") from None
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        raise ValueError(f"Only http(s) URLs with a host are supported: {url!r}")
+    if parts.username is not None or parts.password is not None:
+        # Leave the URL out of the message so the credentials are not repeated.
+        raise ValueError(f"URLs with embedded credentials are not supported (host: {host}).")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"Local addresses are not supported: {url!r}")
+    address = _address_literal(host)
+    if address is not None:
+        mapped = getattr(address, "ipv4_mapped", None)
+        if not (mapped or address).is_global:
+            raise ValueError(f"Local or private addresses are not supported: {url!r}")
+    return urlunsplit(parts._replace(fragment=""))
 
 
 class WebRouter_Search_Tool(BaseTool):
@@ -28,7 +69,7 @@ class WebRouter_Search_Tool(BaseTool):
                 "query": "str - The search query. Omit when reading pages.",
                 "num_results": "int - The number of search results to return (default: 10, max: 20).",
                 "site": "str - Optional domain to restrict search results to, e.g. 'arxiv.org' (default: None).",
-                "urls": "list[str] - Up to 10 HTTP(S) page URLs to read. Omit when searching.",
+                "urls": "list[str] - Up to 10 public HTTP(S) page URLs to read, without credentials. Omit when searching.",
             },
             output_type="list - A list of dictionaries: title, link and snippet for search results; title, link and content for pages; or an error field.",
             demo_commands=[
@@ -63,7 +104,7 @@ class WebRouter_Search_Tool(BaseTool):
             query (str): The search query.
             num_results (int): The number of search results to return (default: 10, max: 20).
             site (str): Optional domain to restrict search results to.
-            urls (list[str]): Up to 10 HTTP(S) page URLs to read instead of searching.
+            urls (list[str]): Up to 10 public HTTP(S) page URLs to read instead of searching.
 
         Returns:
             List[Dict[str, Any]]: A list of dictionaries containing search results or page text.
@@ -74,6 +115,12 @@ class WebRouter_Search_Tool(BaseTool):
             return [{"error": "Supply either query or urls, not both."}]
         if urls and len(urls) > 10:
             return [{"error": "Supply at most 10 urls."}]
+        if urls:
+            # Check every URL before any is sent: the remaining URL goes to external providers.
+            try:
+                urls = [_public_url(url) for url in urls]
+            except ValueError as exc:
+                return [{"error": str(exc)}]
 
         try:
             # use_environment=False: never pick up provider keys from the process environment or a .env file.
