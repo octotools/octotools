@@ -192,30 +192,47 @@ class AtlasCacheTests(unittest.TestCase):
 
 
 class ScriptedAtlasServer:
-    """Replies from a fixed script and serves a /models catalog entry."""
+    """Replies from a fixed script and serves a /models catalog entry.
 
-    def __init__(self, replies, structured_in_catalog=True):
+    ``catalog`` is a list of per-request modes (the last one repeats):
+    "structured" / "plain" (entry with or without structured_outputs),
+    "no-metadata" (entry without capability metadata), "absent" (model not
+    listed) or "error" (HTTP 503).
+    """
+
+    def __init__(self, replies, structured_in_catalog=True, catalog=None):
         self.replies = list(replies)
-        self.structured_in_catalog = structured_in_catalog
+        self.catalog = list(catalog or ["structured" if structured_in_catalog else "plain"])
         self.bodies = []
         self.catalog_requests = 0
 
+    def _catalog(self):
+        mode = self.catalog[min(self.catalog_requests, len(self.catalog) - 1)]
+        self.catalog_requests += 1
+        if mode == "error":
+            return httpx.Response(503, json={"code": 503, "msg": "unavailable"})
+        entry = {"id": "m", "object": "model", "created": 0, "owned_by": "atlas"}
+        if mode == "absent":
+            entry["id"] = "other"
+        if mode in ("structured", "plain"):
+            params = {"max_tokens": {"type": "integer"}}
+            if mode == "structured":
+                params["structured_outputs"] = {"type": "boolean"}
+            entry["output_modalities"] = [{"type": "text", "supported_parameters": params}]
+        return httpx.Response(200, json={"object": "list", "data": [entry]})
+
     def __call__(self, request):
         if request.method == "GET" and request.url.path.endswith("/models"):
-            self.catalog_requests += 1
-            params = {"max_tokens": {"type": "integer"}}
-            if self.structured_in_catalog:
-                params["structured_outputs"] = {"type": "boolean"}
-            return httpx.Response(200, json={"object": "list", "data": [{
-                "id": "m", "object": "model", "created": 0, "owned_by": "atlas",
-                "output_modalities": [{"type": "text", "supported_parameters": params}],
-            }]})
+            return self._catalog()
         self.bodies.append(json.loads(request.content))
         reply = self.replies.pop(0)
         if isinstance(reply, int):
             # Atlas Cloud's real body for both a bad max_tokens and an
             # unsupported response_format.
             return httpx.Response(reply, json={"code": reply, "msg": "invalid request params"})
+        if reply[0] == "error":
+            _, status, error = reply
+            return httpx.Response(status, json={"error": error})
         finish_reason, message = reply
         return httpx.Response(200, json={
             "id": "x", "object": "chat.completion", "created": 0, "model": "m",
@@ -277,6 +294,61 @@ class AtlasStructuredFallbackTests(unittest.TestCase):
         engine = self.engine(server)
         self.assertEqual(engine.generate("q", response_format=Answer), "I can't help with that.")
         self.assertEqual(len(server.bodies), 1)
+
+    def test_error_naming_max_tokens_param_is_raised_without_catalog_lookup(self):
+        error = {"message": "max_tokens is too large: 1000000000.", "type": "invalid_request_error",
+                 "param": "max_tokens", "code": None}
+        server = ScriptedAtlasServer([("error", 400, error), OK_JSON], structured_in_catalog=False)
+        engine = self.engine(server)
+        with self.assertRaises(openai.BadRequestError):
+            engine.generate("q", max_tokens=10**9, response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)
+        self.assertEqual(server.catalog_requests, 0)
+        self.assertEqual(engine.generate("q", response_format=Answer), Answer(value="v"))
+        self.assertIn("response_format", server.bodies[-1])
+
+    def test_error_message_naming_max_tokens_is_raised_without_catalog_lookup(self):
+        error = {"message": "Invalid value for max_tokens: must be <= 8192"}
+        server = ScriptedAtlasServer([("error", 422, error)], structured_in_catalog=False)
+        engine = self.engine(server)
+        with self.assertRaises(openai.UnprocessableEntityError):
+            engine.generate("q", max_tokens=10**9, response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)
+        self.assertEqual(server.catalog_requests, 0)
+
+    def test_invalid_schema_is_raised_and_keeps_structured_output(self):
+        error = {"message": "Invalid schema for response_format 'Answer': 'additionalProperties' "
+                            "is required to be supplied and to be false.",
+                 "type": "invalid_request_error", "param": "response_format",
+                 "code": "invalid_json_schema"}
+        server = ScriptedAtlasServer([("error", 400, error), OK_JSON], structured_in_catalog=False)
+        engine = self.engine(server)
+        with self.assertRaises(openai.BadRequestError):
+            engine.generate("q", response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)
+        self.assertEqual(engine.generate("q2", response_format=Answer), Answer(value="v"))
+        self.assertEqual(["response_format" in b for b in server.bodies], [True, True])
+
+    def test_generic_400_is_raised_when_catalog_lacks_capability_metadata(self):
+        for mode in ("no-metadata", "absent"):
+            with self.subTest(catalog=mode):
+                server = ScriptedAtlasServer([400], catalog=[mode])
+                engine = self.engine(server)
+                with self.assertRaises(openai.BadRequestError):
+                    engine.generate("q", response_format=Answer)
+                self.assertEqual(len(server.bodies), 1)
+                self.assertIsNone(engine._catalog_structured)
+
+    def test_failed_catalog_lookup_is_not_cached(self):
+        server = ScriptedAtlasServer([400, 400, ("stop", {"content": "v"})],
+                                     catalog=["error", "plain"])
+        engine = self.engine(server)
+        with self.assertRaises(openai.BadRequestError):
+            engine.generate("q", response_format=Answer)  # /models down: unknown, no fallback
+        self.assertEqual(engine.generate("q", response_format=Answer), "v")  # looked up again
+        self.assertEqual(server.catalog_requests, 2)
+        self.assertEqual(["response_format" in b for b in server.bodies], [True, True, False])
+        self.assertIs(engine._catalog_structured, False)
 
 
 if __name__ == "__main__":
