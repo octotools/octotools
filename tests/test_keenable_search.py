@@ -1,9 +1,11 @@
+import inspect
 import os
 import unittest
 from unittest.mock import MagicMock, patch
 
 from octotools.models.initializer import Initializer
 from octotools.tools.keenable_search.tool import Keenable_Search_Tool
+from octotools.tools.serply_search.tool import Serply_Search_Tool
 
 
 def fake_response(status_code=200, payload=None, reason="OK"):
@@ -78,6 +80,31 @@ class KeenableSearchTests(unittest.TestCase):
         with patch("requests.post", return_value=fake_response(400, payload, "Bad Request")):
             result = self.tool.execute(query="python", published_after="last week")
         self.assertEqual(result, [{"error": "Keenable API error (HTTP 400): Invalid published_after value"}])
+
+    def test_objective_is_sent_trimmed_and_capped(self):
+        with patch("requests.post", return_value=fake_response(payload={"results": []})) as post:
+            self.tool.execute(query="python", objective="  Find the Python 3.13 release notes.  ")
+            self.assertEqual(post.call_args.kwargs["json"], {
+                "query": "python", "max_results": 10,
+                "objective": "Find the Python 3.13 release notes.",
+            })
+            self.tool.execute(query="python", objective="x" * 1500)
+        self.assertEqual(post.call_args.kwargs["json"]["objective"], "x" * 1000)
+
+    def test_request_is_unchanged_without_a_usable_objective(self):
+        with patch("requests.post", return_value=fake_response(payload={"results": []})) as post:
+            for objective in (None, "", "   \n\t", 42):
+                with self.subTest(objective=objective):
+                    self.tool.execute(query="python", objective=objective)
+                    self.assertEqual(post.call_args.kwargs["json"], {"query": "python", "max_results": 10})
+
+    def test_objective_is_listed_for_keenable_only(self):
+        self.assertIn("objective", self.tool.get_metadata()["input_types"])
+        self.assertTrue(self.tool.get_metadata()["input_types"]["objective"].startswith("str - Strongly encouraged: always fill this in."))
+        with patch.dict("os.environ", {"SERPLY_API_KEY": "test-key"}):
+            other = Serply_Search_Tool()
+        self.assertNotIn("objective", other.get_metadata()["input_types"])
+        self.assertNotIn("objective", inspect.signature(other.execute).parameters)
 
     def test_loaded_only_when_named_in_enabled_tools(self):
         # Isolate discovery from unrelated tools and their dependencies.
