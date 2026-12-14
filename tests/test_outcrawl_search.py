@@ -148,15 +148,16 @@ class OutcrawlSearchTests(unittest.TestCase):
 
     def test_bad_num_results_does_not_abort_executor_batch(self):
         self.discover(["Outcrawl_Search_Tool"])  # puts the toolbox on the import path
-        executor = Executor("gpt-4o")
+        executor = Executor("gpt-4o", available_tools=["Outcrawl_Search_Tool"])
         with tempfile.TemporaryDirectory() as cache_dir:
             executor.set_query_cache_dir(cache_dir)
-            command = "\n".join([
-                'execution = tool.execute(query="python", num_results=None)',
-                'execution = tool.execute(query="python", num_results=2)',
+            command = json.dumps([
+                {"query": "python", "num_results": None},
+                {"query": "python", "num_results": 2},
             ])
             with patch("requests.post", return_value=fake_response(payload=hits_payload())) as post:
                 results = executor.execute_tool_command("Outcrawl_Search_Tool", command)
+        self.assertIsInstance(results, list, results)
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0], NUM_RESULTS_ERROR)
         self.assertEqual([item["link"] for item in results[1]],
