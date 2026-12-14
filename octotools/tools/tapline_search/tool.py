@@ -77,7 +77,7 @@ class Tapline_Search_Tool(BaseTool):
             not isinstance(country, str) or len(country) != 2 or not country.isascii() or not country.isalpha()
         ):
             return [{"error": "country must be a two-letter country code, e.g. 'us'."}]
-        if time_range is not None and time_range not in self.TIME_RANGES:
+        if time_range is not None and (not isinstance(time_range, str) or time_range not in self.TIME_RANGES):
             return [{"error": f"time_range must be one of: {', '.join(self.TIME_RANGES)}."}]
 
         params = {"query": query}

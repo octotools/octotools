@@ -131,6 +131,21 @@ class TaplineSearchTests(unittest.TestCase):
         self.assertEqual(results[1], [{"error": "num_results must be an integer between 1 and 20."}])
         self.assertEqual(len(self.tapline["requests"]), 1)
 
+    def test_non_string_time_range_keeps_first_and_third_results(self):
+        self.tapline["payload"] = {"results": [self.row()]}
+        expected = [{"title": "Python 0", "link": "https://www.python.org/0", "snippet": "Official site."}]
+        for bad_time_range in (["week"], {"week": True}):
+            with self.subTest(time_range=bad_time_range):
+                self.tapline["requests"].clear()
+                results = self.call_batch(
+                    {"query": "python"}, {"query": "python", "time_range": bad_time_range}, {"query": "python"}
+                )
+                self.assertEqual(len(results), 3)
+                self.assertEqual(results[0], expected)
+                self.assertEqual(results[1], [{"error": "time_range must be one of: day, week, month, year."}])
+                self.assertEqual(results[2], expected)
+                self.assertEqual(len(self.tapline["requests"]), 2)
+
     def test_invalid_inputs_do_not_call_provider(self):
         for arguments in (
             {"query": ""},
@@ -145,6 +160,13 @@ class TaplineSearchTests(unittest.TestCase):
             {"query": "valid", "country": "gbr"},
             {"query": "valid", "country": 1},
             {"query": "valid", "time_range": "decade"},
+            {"query": "valid", "time_range": ["week"]},
+            {"query": "valid", "time_range": {"week": True}},
+            {"query": "valid", "time_range": 1},
+            {"query": "valid", "country": ["gb"]},
+            {"query": ["valid"]},
+            {"query": {"q": "valid"}},
+            {"query": "valid", "num_results": [5]},
         ):
             with self.subTest(arguments=arguments):
                 self.assertIn("error", self.call(**arguments)[0])
