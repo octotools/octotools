@@ -22,25 +22,24 @@ def _address_literal(host):
 def _public_url(url):
     """Return the URL without its fragment, or raise ValueError if it must not be sent."""
     if not isinstance(url, str):
-        raise ValueError(f"URL must be a string: {url!r}")
+        raise ValueError("URL must be a string.")
     try:
         parts = urlsplit(url.strip())
         host = (parts.hostname or "").rstrip(".").lower()
         parts.port  # Raises ValueError for an invalid port.
-    except ValueError as exc:
-        raise ValueError(f"Invalid URL {url!r}: {exc}") from None
+    except ValueError:
+        raise ValueError("Invalid URL.") from None
     if parts.scheme.lower() not in ("http", "https") or not host:
-        raise ValueError(f"Only http(s) URLs with a host are supported: {url!r}")
+        raise ValueError("Only http(s) URLs with a host are supported.")
     if parts.username is not None or parts.password is not None:
-        # Leave the URL out of the message so the credentials are not repeated.
-        raise ValueError(f"URLs with embedded credentials are not supported (host: {host}).")
+        raise ValueError("URLs with embedded credentials are not supported.")
     if host == "localhost" or host.endswith(".localhost"):
-        raise ValueError(f"Local addresses are not supported: {url!r}")
+        raise ValueError("Local addresses are not supported.")
     address = _address_literal(host)
     if address is not None:
         mapped = getattr(address, "ipv4_mapped", None)
         if not (mapped or address).is_global:
-            raise ValueError(f"Local or private addresses are not supported: {url!r}")
+            raise ValueError("Local or private addresses are not supported.")
     return urlunsplit(parts._replace(fragment=""))
 
 
@@ -111,6 +110,8 @@ class WebRouter_Search_Tool(BaseTool):
         """
         if isinstance(urls, str):
             urls = [urls]
+        elif urls is not None and not isinstance(urls, list):
+            return [{"error": "urls must be a URL string or a list of URL strings."}]
         if bool(query) == bool(urls):
             return [{"error": "Supply either query or urls, not both."}]
         if urls and len(urls) > 10:

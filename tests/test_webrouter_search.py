@@ -1,9 +1,12 @@
+import json
 import os
 import sys
+import tempfile
 import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from octotools.models.executor import Executor
 from octotools.models.initializer import Initializer
 from octotools.tools.webrouter_search.tool import WebRouter_Search_Tool
 
@@ -160,6 +163,52 @@ class WebRouterSearchTests(unittest.TestCase):
         router.extract.assert_called_once_with(
             ["http://93.184.215.14/", "http://[2606:4700::1111]/"], timeout=12
         )
+
+    def test_url_parse_error_omits_input_and_exception_details(self):
+        router_class, _ = fake_router()
+        self.tool.router_class = router_class
+        with patch(
+            "octotools.tools.webrouter_search.tool.urlsplit",
+            side_effect=ValueError("dummy parser detail"),
+        ):
+            output = self.tool.execute(urls=["https://example.org/dummy-input"])
+
+        self.assertEqual(output, [{"error": "Invalid URL."}])
+        router_class.assert_not_called()
+
+    def test_invalid_url_containers_leave_adjacent_batch_calls_intact(self):
+        before = "https://example.org/before"
+        after = "https://example.org/after"
+        router_class, router = fake_router()
+        router.extract.side_effect = [
+            SimpleNamespace(documents=[result("Page", url, content="Text")], failures=[])
+            for url in (before, after)
+        ]
+        sys.modules["web_router"].WebRouter = router_class
+        tool_name = "WebRouter_Search_Tool"
+        executor = Executor("gpt-4o", available_tools=[tool_name])
+        calls = [
+            {"urls": [before]},
+            {"urls": True},
+            {"urls": 2},
+            {"urls": {}},
+            {"urls": after},
+        ]
+        with tempfile.TemporaryDirectory() as cache_dir, patch.dict(sys.modules, {
+            "tools.webrouter_search.tool": sys.modules[WebRouter_Search_Tool.__module__],
+        }):
+            executor.set_query_cache_dir(cache_dir)
+            output = executor.execute_tool_command(tool_name, json.dumps(calls))
+
+        error = [{"error": "urls must be a URL string or a list of URL strings."}]
+        self.assertEqual(output, [
+            [{"title": "Page", "link": before, "content": "Text"}],
+            error,
+            error,
+            error,
+            [{"title": "Page", "link": after, "content": "Text"}],
+        ])
+        self.assertEqual(router.extract.call_count, 2)
 
     def test_loaded_only_when_named_in_enabled_tools(self):
         # Isolate discovery from unrelated tools and their dependencies.
