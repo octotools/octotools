@@ -36,6 +36,7 @@ Issues = "https://github.com/octotools/octotools/issues"
 
 [project.optional-dependencies]
 parallel-search = ["mcp>=1.30,<2"]
+webrouter-search = ["webrouter>=0.17"]
 dev = [
     "black>=25.1.0",
     "isort>=6.0.1"
