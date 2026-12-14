@@ -6,12 +6,15 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from octotools.models.executor import Executor
 from octotools.models.initializer import Initializer
 from octotools.tools.firecrawl_search.tool import Firecrawl_Search_Tool
 
 KEY_ERROR = [{"error": "Set a valid FIRECRAWL_API_KEY environment variable, or unset it."}]
 NUM_RESULTS_ERROR = [{"error": "num_results must be an integer between 1 and 20."}]
+QUERY_LENGTH_ERROR = [{"error": "query must be at most 500 characters."}]
 TOOL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "octotools", "tools", "firecrawl_search",
@@ -106,6 +109,57 @@ class FirecrawlSearchTests(unittest.TestCase):
             with self.subTest(arguments=arguments), patch("requests.post") as post:
                 self.assertEqual(self.tool.execute(**arguments), [{"error": error}])
                 post.assert_not_called()
+
+    def test_query_length_boundary(self):
+        with patch("requests.post", return_value=fake_response(payload=web_payload())) as post:
+            result = self.tool.execute(query="a" * 500, num_results=2)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args.kwargs["json"]["query"], "a" * 500)
+        self.assertEqual(len(result), 2)
+        with patch("requests.post") as post:
+            self.assertEqual(self.tool.execute(query="a" * 501), QUERY_LENGTH_ERROR)
+        post.assert_not_called()
+
+    def transport_headers(self, env):
+        """Run the real Requests stack with a .netrc present and return the headers it would send."""
+        sent = []
+
+        def send(adapter, request, **kwargs):
+            sent.append(request)
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps(web_payload()).encode()
+            response.headers["Content-Type"] = "application/json"
+            response.request = request
+            response.url = request.url
+            return response
+
+        with tempfile.TemporaryDirectory() as home:
+            netrc_path = os.path.join(home, ".netrc")
+            with open(netrc_path, "w") as netrc_file:
+                netrc_file.write(
+                    "machine api.firecrawl.dev login netrc-user password netrc-password\n"
+                    "default login default-user password default-password\n"
+                )
+            os.chmod(netrc_path, 0o600)
+            with patch.dict("os.environ", {"HOME": home, "NETRC": netrc_path, **env}, clear=True):
+                tool = Firecrawl_Search_Tool()
+                with patch("requests.adapters.HTTPAdapter.send", autospec=True, side_effect=send):
+                    control = requests.post("https://api.firecrawl.dev/v2/search", json={})
+                    result = tool.execute(query="python", num_results=2)
+        self.assertTrue(control.request.headers["Authorization"].startswith("Basic "))
+        self.assertEqual(len(result), 2)
+        self.assertEqual(len(sent), 2)
+        return sent[1].headers
+
+    def test_netrc_does_not_override_bearer_key_at_transport(self):
+        headers = self.transport_headers({"FIRECRAWL_API_KEY": self.secret})
+        self.assertEqual(headers["Authorization"], "Bearer " + self.secret)
+
+    def test_netrc_not_used_without_key_at_transport(self):
+        for env in ({}, {"FIRECRAWL_API_KEY": ""}):
+            with self.subTest(env=env):
+                self.assertNotIn("Authorization", self.transport_headers(env))
 
     def test_maps_results_and_sends_bearer_key(self):
         with patch("requests.post", return_value=fake_response(payload=web_payload())) as post:

@@ -9,6 +9,12 @@ load_dotenv()
 
 _SEARCH_URL = "https://api.firecrawl.dev/v2/search"
 _MAX_RESULTS = 20
+_MAX_QUERY_LENGTH = 500
+
+
+def _no_netrc_auth(request):
+    """Explicit no-op auth, so Requests never adds .netrc credentials to the request."""
+    return request
 
 
 class Firecrawl_Search_Tool(BaseTool):
@@ -22,7 +28,7 @@ class Firecrawl_Search_Tool(BaseTool):
             tool_description="A tool that performs web searches through the Firecrawl API and returns the title, link, and snippet of each result.",
             tool_version="1.0.0",
             input_types={
-                "query": "str - Nonempty search query.",
+                "query": f"str - Nonempty search query, at most {_MAX_QUERY_LENGTH} characters.",
                 "num_results": f"int - Number of results, 1 to {_MAX_RESULTS} (default: 10).",
             },
             output_type="list - Search results with title, link and snippet; failures have an error field.",
@@ -49,7 +55,7 @@ class Firecrawl_Search_Tool(BaseTool):
         same batch still run.
 
         Parameters:
-            query (str): The search query.
+            query (str): The search query (at most 500 characters).
             num_results (int): The number of search results to return (1 to 20, default: 10).
 
         Returns:
@@ -65,6 +71,8 @@ class Firecrawl_Search_Tool(BaseTool):
             return [{"error": "Set a valid FIRECRAWL_API_KEY environment variable, or unset it."}]
         if not isinstance(query, str) or not query.strip():
             return [{"error": "query must be a nonempty string."}]
+        if len(query) > _MAX_QUERY_LENGTH:
+            return [{"error": f"query must be at most {_MAX_QUERY_LENGTH} characters."}]
         if type(num_results) is not int or not 1 <= num_results <= _MAX_RESULTS:
             return [{"error": f"num_results must be an integer between 1 and {_MAX_RESULTS}."}]
 
@@ -80,6 +88,7 @@ class Firecrawl_Search_Tool(BaseTool):
                 _SEARCH_URL,
                 json={"query": query, "limit": num_results, "sources": ["web"]},
                 headers=headers,
+                auth=_no_netrc_auth,
                 timeout=30,
                 allow_redirects=False,
             )
