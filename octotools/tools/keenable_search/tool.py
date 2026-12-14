@@ -8,6 +8,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+MAX_OBJECTIVE_CHARS = 1000  # Longest objective the Keenable API accepts.
+
+
 class Keenable_Search_Tool(BaseTool):
     # Works without an API key, so load it only when it is named in enabled_tools, not via ["all"].
     load_with_all = False
@@ -23,6 +26,7 @@ class Keenable_Search_Tool(BaseTool):
                 "site": "str - Optional domain to restrict results to, e.g. 'arxiv.org' (default: None).",
                 "published_after": "str - Optional start date filter in YYYY-MM-DD format (default: None).",
                 "published_before": "str - Optional end date filter in YYYY-MM-DD format (default: None).",
+                "objective": "str - Strongly encouraged: always fill this in. Write 2-3 natural sentences, with no field labels and no line breaks, that cover: the facts, figures, dates or names a useful page would state (only ones you actually know; never guess); task context the query does not state (who, where, when, eligibility, date window); which kinds of sources count or must be excluded; what is already established from earlier steps; and what is still unknown. Do not paste the conversation. At most 1,000 characters. (default: None).",
             },
             output_type="list - A list of dictionaries containing search result information.",
             demo_commands=[
@@ -33,6 +37,10 @@ class Keenable_Search_Tool(BaseTool):
                 {
                     "command": 'execution = tool.execute(query="protein structure prediction", num_results=5, site="arxiv.org", published_after="2025-01-01")',
                     "description": "Search arxiv.org for 'protein structure prediction' pages published since 2025-01-01 and return 5 results."
+                },
+                {
+                    "command": 'execution = tool.execute(query="AlphaFold 3 ligand binding accuracy", objective="Find the AlphaFold 3 paper results on protein-ligand binding accuracy compared with docking tools. Peer-reviewed papers and official DeepMind pages count; blog summaries do not.")',
+                    "description": "Search with an objective that says what the page must contain and which sources count."
                 },
             ],
         )
@@ -47,6 +55,7 @@ class Keenable_Search_Tool(BaseTool):
         site: Optional[str] = None,
         published_after: Optional[str] = None,
         published_before: Optional[str] = None,
+        objective: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Executes a web search through Keenable based on the provided query.
@@ -57,6 +66,7 @@ class Keenable_Search_Tool(BaseTool):
             site (str): Optional domain to restrict results to.
             published_after (str): Optional start date filter in YYYY-MM-DD format.
             published_before (str): Optional end date filter in YYYY-MM-DD format.
+            objective (str): Optional goal text, sent only when non-blank (trimmed, at most 1000 characters).
 
         Returns:
             List[Dict[str, Any]]: A list of dictionaries containing search result information.
@@ -69,6 +79,8 @@ class Keenable_Search_Tool(BaseTool):
             payload["published_after"] = published_after
         if published_before:
             payload["published_before"] = published_before
+        if isinstance(objective, str) and objective.strip():
+            payload["objective"] = objective.strip()[:MAX_OBJECTIVE_CHARS]
 
         # Without a key, use the public endpoint, which requires an app title.
         headers = {"X-Keenable-Title": self.app_title}
