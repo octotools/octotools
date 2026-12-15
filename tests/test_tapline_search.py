@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import requests
+
 from octotools.models.executor import Executor
 from octotools.models.initializer import Initializer
 from octotools.tools.tapline_search import tool as tapline_search
@@ -114,6 +116,27 @@ class TaplineSearchTests(unittest.TestCase):
         self.assertEqual(headers["X-API-Key"], self.secret)
         self.assertEqual(headers["User-Agent"], "octotools-tapline-search")
         self.assertEqual(params, {"query": ["python"], "country": ["gb"], "freshness": ["past_week"]})
+
+    def test_netrc_credentials_are_not_sent_at_transport(self):
+        self.tapline["payload"] = {"results": [self.row()]}
+        with tempfile.TemporaryDirectory() as home:
+            netrc_path = os.path.join(home, ".netrc")
+            with open(netrc_path, "w") as netrc_file:
+                netrc_file.write(
+                    "machine 127.0.0.1 login netrc-user password netrc-password\n"
+                    "default login default-user password default-password\n"
+                )
+            os.chmod(netrc_path, 0o600)
+            with patch.dict(os.environ, {"HOME": home, "NETRC": netrc_path}):
+                requests.get(self.native._SEARCH_URL, timeout=5)
+                result = self.call(query="python")
+        control_headers, _ = self.tapline["requests"][0]
+        tool_headers, _ = self.tapline["requests"][1]
+        self.assertTrue(control_headers["Authorization"].startswith("Basic "))
+        self.assertEqual(result, [{"title": "Python 0", "link": "https://www.python.org/0", "snippet": "Official site."}])
+        self.assertEqual(len(self.tapline["requests"]), 2)
+        self.assertNotIn("Authorization", tool_headers)
+        self.assertEqual(tool_headers["X-API-Key"], self.secret)
 
     def test_cross_origin_redirect_is_not_followed(self):
         self.tapline["status"] = 307

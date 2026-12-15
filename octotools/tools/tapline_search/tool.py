@@ -13,6 +13,11 @@ _SEARCH_URL = "https://api.tapline.sh/v1/brave-search/search"
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+def _no_netrc_auth(request):
+    """Explicit no-op auth, so Requests never adds .netrc credentials to the request."""
+    return request
+
+
 class Tapline_Search_Tool(BaseTool):
     # Needs TAPLINE_API_KEY, so load it only when it is named in enabled_tools, not via ["all"].
     load_with_all = False
@@ -92,6 +97,7 @@ class Tapline_Search_Tool(BaseTool):
                 _SEARCH_URL,
                 params=params,
                 headers=headers,
+                auth=_no_netrc_auth,
                 timeout=30,
                 allow_redirects=False,
                 stream=True,
