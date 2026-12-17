@@ -171,6 +171,10 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
         message = response.choices[0].message
         if message.refusal:
             return message.refusal
+        if message.parsed is None:
+            # A successful stop with empty/null content: surface it instead of
+            # paying for a second generation through the text path.
+            return message.content or ""
         return message.parsed
 
     _FORMAT_WORDS = ("response_format", "json_schema", "structured output")
@@ -192,11 +196,14 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
         # The error names some other request parameter (e.g. max_tokens).
         if param and not param.startswith("response_format"):
             return False
-        if any(word in detail for word in self._FORMAT_WORDS):
-            return True
+        # An explicit complaint about another request parameter wins over the
+        # format keywords: "max_tokens must be at least 16 for structured
+        # output" is a bad max_tokens, not a rejected response_format.
         other_params = [name for name in params if name not in ("model", "response_format")]
         if any(re.search(r"\b%s\b" % re.escape(name.lower()), detail) for name in other_params):
             return False
+        if any(word in detail for word in self._FORMAT_WORDS):
+            return True
         # Generic error that names no parameter. Atlas Cloud answers both an
         # unsupported response_format and an invalid parameter with the same
         # "invalid request params" body, so ask the model catalog whether this

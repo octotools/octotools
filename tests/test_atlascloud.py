@@ -329,6 +329,26 @@ class AtlasStructuredFallbackTests(unittest.TestCase):
         self.assertEqual(engine.generate("q2", response_format=Answer), Answer(value="v"))
         self.assertEqual(["response_format" in b for b in server.bodies], [True, True])
 
+    def test_empty_successful_reply_is_surfaced_without_second_request(self):
+        for message in ({"content": ""}, {"content": None}):
+            with self.subTest(message=message):
+                server = ScriptedAtlasServer([("stop", message), ("stop", {"content": "again"})])
+                engine = self.engine(server)
+                self.assertEqual(engine.generate("q", response_format=Answer), "")
+                self.assertEqual(len(server.bodies), 1)
+                self.assertFalse(engine._structured_unsupported)
+
+    def test_message_only_422_naming_max_tokens_and_structured_output_is_raised(self):
+        error = {"message": "max_tokens must be at least 16 for structured output"}
+        server = ScriptedAtlasServer([("error", 422, error), OK_JSON], structured_in_catalog=False)
+        engine = self.engine(server)
+        with self.assertRaises(openai.UnprocessableEntityError):
+            engine.generate("q", max_tokens=4, response_format=Answer)
+        self.assertEqual(len(server.bodies), 1)
+        self.assertEqual(server.catalog_requests, 0)
+        self.assertEqual(engine.generate("q", response_format=Answer), Answer(value="v"))
+        self.assertIn("response_format", server.bodies[-1])  # structured output still on
+
     def test_generic_400_is_raised_when_catalog_lacks_capability_metadata(self):
         for mode in ("no-metadata", "absent"):
             with self.subTest(catalog=mode):
