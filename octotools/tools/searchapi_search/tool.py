@@ -1,6 +1,7 @@
 import os
 import requests
 from typing import List, Dict, Any, Optional
+from urllib.parse import urlsplit
 
 from octotools.tools.base import BaseTool
 
@@ -16,6 +17,17 @@ _NO_RESULTS = "Google didn't return any results."
 def _no_netrc_auth(request):
     """Explicit no-op auth, so Requests never adds .netrc credentials to the request."""
     return request
+
+
+def _is_web_url(link):
+    """Whether link is an http(s) URL with a hostname and no whitespace or control characters."""
+    if not isinstance(link, str) or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in link):
+        return False
+    try:
+        parts = urlsplit(link)
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        return False
 
 
 class SearchApi_Search_Tool(BaseTool):
@@ -143,7 +155,7 @@ class SearchApi_Search_Tool(BaseTool):
             if not isinstance(item, dict):
                 raise ValueError("Invalid SearchApi result")
             link = item.get("link")
-            if not isinstance(link, str) or not link.startswith(("http://", "https://")):
+            if not _is_web_url(link):
                 continue
             title = item.get("title") or ""
             snippet = item.get("snippet") or ""

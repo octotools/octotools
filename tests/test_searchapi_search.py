@@ -144,6 +144,20 @@ class SearchApiSearchTests(unittest.TestCase):
             result = self.tool.execute(query="python", num_results=3)
         self.assertEqual(result[2], {"title": "Extra", "link": "https://example.org/", "snippet": "Over the limit."})
 
+    def test_results_without_a_valid_hostname_are_skipped(self):
+        for link in (
+            "https://", "https:///path", "https://:443/", "https://[", "https://exa mple.org/",
+            "https://example.org/\n", "ftp://example.org/", "", None, 7,
+        ):
+            payload = {"organic_results": [
+                {"title": "Malformed", "link": link, "snippet": "Skipped."},
+                {"title": "Valid", "link": "https://example.org/", "snippet": "Kept."},
+            ]}
+            with self.subTest(link=link), \
+                    patch("requests.get", return_value=fake_response(payload=payload)):
+                result = self.tool.execute(query="python")
+                self.assertEqual([item["title"] for item in result], ["Valid"])
+
     def test_country_and_time_range_are_sent(self):
         with patch("requests.get", return_value=fake_response(payload=google_payload())) as get:
             self.tool.execute(query="python", gl="GB", time_range="week")
