@@ -205,7 +205,7 @@ class TinyFishSearchTests(unittest.TestCase):
         self.assertEqual(self.tinyfish["requests"], [])
 
     def test_provider_failures_do_not_reflect_credentials(self):
-        for status in (301, 400, 401, 403, 422, 429, 500, 503):
+        for status in (301, 400, 401, 402, 403, 422, 429, 500, 503):
             with self.subTest(status=status):
                 self.tinyfish["status"] = status
                 self.tinyfish["payload"] = {"message": self.secret}
@@ -219,6 +219,10 @@ class TinyFishSearchTests(unittest.TestCase):
         self.assertEqual(self.call(query="valid"), [{"error": "TinyFish search failed (HTTP 401). Check your TinyFish API key."}])
         self.tinyfish["status"] = 429
         self.assertEqual(self.call(query="valid"), [{"error": "TinyFish search failed (HTTP 429). Try again later after the rate limit resets."}])
+        self.tinyfish["status"] = 402
+        self.assertEqual(self.call(query="valid"), [{"error": "TinyFish search failed (HTTP 402). Add credits to your TinyFish account."}])
+        self.tinyfish["status"] = 403
+        self.assertEqual(self.call(query="valid"), [{"error": "TinyFish search failed (HTTP 403). TinyFish's upstream search service refused the request."}])
 
     def test_malformed_bodies_fail_safely(self):
         for payload in (None, [], {}, {"results": None}, b"not json"):

@@ -42,7 +42,7 @@ class TinyFish_Search_Tool(BaseTool):
             input_types={
                 "query": "str - Nonempty search query, at most 2000 characters.",
                 "num_results": "int - The number of search results to return, 1 to 10 (default: 10).",
-                "country": "str - Optional two-letter country code for localized results, e.g. 'us', 'gb', 'de' (default: None).",
+                "country": "str - Optional two-letter country code for localized results, e.g. 'us', 'gb', 'de' (default: TinyFish uses US).",
                 "time_range": "str - Optional recency filter: 'day', 'week', 'month', or 'year' (default: None).",
             },
             output_type="list - A list of dictionaries containing search result information.",
@@ -120,7 +120,8 @@ class TinyFish_Search_Tool(BaseTool):
                 if response.status_code != 200:
                     guidance = {
                         401: " Check your TinyFish API key.",
-                        403: " Check your TinyFish account access.",
+                        402: " Add credits to your TinyFish account.",
+                        403: " TinyFish's upstream search service refused the request.",
                         429: " Try again later after the rate limit resets.",
                     }.get(response.status_code, "")
                     return [{"error": f"TinyFish search failed (HTTP {response.status_code}).{guidance}"}]
