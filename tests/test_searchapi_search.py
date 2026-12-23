@@ -158,6 +158,14 @@ class SearchApiSearchTests(unittest.TestCase):
                 result = self.tool.execute(query="python")
                 self.assertEqual([item["title"] for item in result], ["Valid"])
 
+    def test_invalid_ports_do_not_take_the_only_slot(self):
+        for link in ("https://example.org:bad/page", "https://example.org:99999/"):
+            payload = google_payload()
+            payload["organic_results"].insert(0, {"title": "Malformed", "link": link})
+            with self.subTest(link=link), patch("requests.get", return_value=fake_response(payload=payload)):
+                result = self.tool.execute(query="python", num_results=1)
+                self.assertEqual([item["link"] for item in result], ["https://www.python.org/"])
+
     def test_country_and_time_range_are_sent(self):
         with patch("requests.get", return_value=fake_response(payload=google_payload())) as get:
             self.tool.execute(query="python", gl="GB", time_range="week")

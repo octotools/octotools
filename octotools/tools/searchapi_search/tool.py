@@ -25,6 +25,7 @@ def _is_web_url(link):
         return False
     try:
         parts = urlsplit(link)
+        _ = parts.port  # Raises ValueError for an invalid port.
         return parts.scheme in ("http", "https") and bool(parts.hostname)
     except ValueError:
         return False
