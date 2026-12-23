@@ -23,6 +23,7 @@ def _is_web_url(url):
         return False
     try:
         parts = urlsplit(url)
+        _ = parts.port  # Raises ValueError for an invalid port.
         return parts.scheme in ("http", "https") and bool(parts.hostname)
     except ValueError:
         return False
@@ -104,7 +105,6 @@ class TinyFish_Search_Tool(BaseTool):
         headers = {
             "X-API-Key": self.api_key,
             "User-Agent": "octotools-tinyfish-search",
-            "X-TF-Client-Name": "octotools",
         }
 
         try:

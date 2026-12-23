@@ -116,7 +116,7 @@ class TinyFishSearchTests(unittest.TestCase):
         headers, params = self.tinyfish["requests"][0]
         self.assertEqual(headers["X-API-Key"], self.secret)
         self.assertEqual(headers["User-Agent"], "octotools-tinyfish-search")
-        self.assertEqual(headers["X-TF-Client-Name"], "octotools")
+        self.assertNotIn("X-TF-Client-Name", headers)
         self.assertEqual(params, {"query": ["python"], "location": ["GB"], "recency_minutes": ["10080"]})
 
     def test_netrc_credentials_are_not_sent_at_transport(self):
@@ -250,6 +250,14 @@ class TinyFishSearchTests(unittest.TestCase):
         ])
         self.tinyfish["payload"] = {"results": bad_rows}
         self.assertEqual(self.call(query="valid"), [{"error": "TinyFish search failed or returned invalid data."}])
+
+    def test_invalid_ports_do_not_take_the_only_slot(self):
+        for url in ("https://example.org:bad/page", "https://example.org:99999/"):
+            self.tinyfish["payload"] = {"results": [{"title": "x", "url": url}, self.row(0)]}
+            self.assertEqual(
+                self.call(query="valid", num_results=1),
+                [{"title": "Python 0", "link": "https://www.python.org/0", "snippet": "Official site."}],
+            )
 
     def test_time_ranges_map_to_recency_minutes(self):
         self.tinyfish["payload"] = {"results": [self.row()]}
