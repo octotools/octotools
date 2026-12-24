@@ -1,0 +1,156 @@
+import base64
+import json
+import os
+from typing import List, Union
+
+import platformdirs
+from openai import OpenAI
+
+from .base import CachedEngine, EngineLM
+
+
+AIGROW_BASE_URL = "https://aigrow.gg/v1"
+
+
+class ChatAigrow(EngineLM, CachedEngine):
+    """AIGROW, an OpenAI-compatible gateway.
+
+    Model strings use the ``aigrow/`` prefix, e.g. ``aigrow/claude-haiku-5.5``.
+    """
+
+    DEFAULT_SYSTEM_PROMPT = "You are a helpful, creative, and smart assistant."
+
+    def __init__(
+        self,
+        model_string: str,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        is_multimodal: bool = False,
+        use_cache: bool = False,
+        **kwargs,
+    ):
+        api_key = os.getenv("AIGROW_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "Please set the AIGROW_API_KEY environment variable to use AIGROW models."
+            )
+
+        self.model_string = model_string.removeprefix("aigrow/")
+        self.system_prompt = system_prompt
+        self.is_multimodal = is_multimodal
+        self.use_cache = use_cache
+
+        if self.use_cache:
+            root = platformdirs.user_cache_dir("octotools")
+            cache_model_string = self.model_string.replace("/", "_")
+            super().__init__(
+                cache_path=os.path.join(root, f"cache_aigrow_{cache_model_string}.db")
+            )
+
+        # No SDK retries: a generation request is sent once.
+        self.client = OpenAI(
+            api_key=api_key, base_url=AIGROW_BASE_URL, max_retries=0, **kwargs
+        )
+
+    def generate(
+        self,
+        content: Union[str, List[Union[str, bytes]]],
+        system_prompt=None,
+        temperature=None,
+        max_tokens=4000,
+        top_p=None,
+        response_format=None,
+        **kwargs,
+    ):
+        """Plain chat completion that returns the text of a complete reply.
+
+        ``temperature`` and ``top_p`` are sent only when the caller sets them:
+        some models behind the endpoint refuse them. ``response_format`` is not
+        forwarded, because not every model supports it there; the planner and
+        the executor parse text replies.
+        """
+        if isinstance(content, list):
+            if not self.is_multimodal:
+                raise NotImplementedError(
+                    "Multimodal generation is only supported when is_multimodal=True."
+                )
+            content = self._format_content(content)
+        elif not isinstance(content, str):
+            raise ValueError(f"Unsupported input type: {type(content)}")
+
+        params = {
+            "model": self.model_string,
+            "messages": [
+                {"role": "system", "content": system_prompt or self.system_prompt},
+                {"role": "user", "content": content},
+            ],
+            "max_tokens": max_tokens,
+            **kwargs,
+        }
+        if temperature is not None:
+            params["temperature"] = temperature
+        if top_p is not None:
+            params["top_p"] = top_p
+
+        cache_key = json.dumps(params, sort_keys=True, default=str)
+        if self.use_cache:
+            cached = self._check_cache(cache_key)
+            if cached is not None:
+                return cached
+
+        response = self.client.chat.completions.create(**params)
+        result = self._complete_text(response)
+        if self.use_cache:
+            self._save_cache(cache_key, result)
+        return result
+
+    def _complete_text(self, response) -> str:
+        """Text of a finished reply. Anything else raises, so a partial answer
+        is neither used as a final one nor cached."""
+        if not response.choices:
+            raise RuntimeError(f"AIGROW returned no choices for {self.model_string}.")
+        choice = response.choices[0]
+        if choice.message.refusal:
+            raise RuntimeError(
+                f"{self.model_string} refused the request: {choice.message.refusal}"
+            )
+        if choice.finish_reason == "length":
+            raise RuntimeError(
+                f"The reply of {self.model_string} was cut at the token limit. Raise max_tokens."
+            )
+        if choice.finish_reason != "stop":
+            raise RuntimeError(
+                f"The reply of {self.model_string} is incomplete "
+                f"(finish_reason: {choice.finish_reason})."
+            )
+        if not (choice.message.content or "").strip():
+            raise RuntimeError(f"{self.model_string} returned an empty reply.")
+        return choice.message.content
+
+    @staticmethod
+    def _image_media_type(data: bytes) -> str:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        raise ValueError("Unsupported image format. Use PNG, JPEG, GIF or WebP.")
+
+    @classmethod
+    def _format_content(cls, content: List[Union[str, bytes]]) -> List[dict]:
+        formatted_content = []
+        for item in content:
+            if isinstance(item, bytes):
+                encoded = base64.b64encode(item).decode("utf-8")
+                url = f"data:{cls._image_media_type(item)};base64,{encoded}"
+                formatted_content.append({"type": "image_url", "image_url": {"url": url}})
+            elif isinstance(item, str):
+                formatted_content.append({"type": "text", "text": item})
+            else:
+                raise ValueError(f"Unsupported input type: {type(item)}")
+        return formatted_content
+
+    def __call__(self, prompt, **kwargs):
+        return self.generate(prompt, **kwargs)
