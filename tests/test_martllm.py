@@ -151,5 +151,62 @@ class MartLLMEngineTests(unittest.TestCase):
         self.assertTrue(llm.cache_path.endswith("cache_martllm_deepseek_deepseek-v3.1.db"))
 
 
+class MartLLMReviewRegressions(unittest.TestCase):
+    """The four cases from the maintainer review of 2026-12-25."""
+
+    def test_prose_quoting_an_earlier_verdict_is_not_structured(self):
+        text = 'Earlier the model said {"value": "old"}. Conclusion: CONTINUE'
+        self.assertIsNone(ChatMartLLM._parse_json_text(text, Answer))
+
+    def test_a_wholly_json_reply_still_parses(self):
+        self.assertEqual(ChatMartLLM._parse_json_text('{"value": "v"}', Answer), Answer(value="v"))
+
+    def test_a_fence_still_parses_but_prose_after_it_does_not(self):
+        self.assertEqual(ChatMartLLM._parse_json_text('```json\n{"value": "v"}\n```', Answer), Answer(value="v"))
+        self.assertIsNone(ChatMartLLM._parse_json_text('```json\n{"value": "v"}\n```\nmore prose', Answer))
+
+    def test_explicit_none_organization_is_treated_as_omitted(self):
+        with patch.dict(os.environ, {"MARTLLM_API_KEY": "k", "OPENAI_ORG_ID": "org-x",
+                                     "OPENAI_PROJECT_ID": "proj-x"}):
+            llm = ChatMartLLM("martllm/deepseek/deepseek-v3.1", organization=None, project=None)
+        self.assertIsNone(llm.client.organization)
+        self.assertIsNone(llm.client.project)
+
+    def test_explicit_organization_is_kept(self):
+        with patch.dict(os.environ, {"MARTLLM_API_KEY": "k"}):
+            llm = ChatMartLLM("martllm/deepseek/deepseek-v3.1", organization="org-y")
+        self.assertEqual(llm.client.organization, "org-y")
+
+    def test_blank_reply_is_not_cached_and_returns_a_string(self):
+        with tempfile.TemporaryDirectory() as cache_dir, patch(
+            "octotools.engine.martllm.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            server = FakeMartLLM(text_answer="   ")
+            llm = engine(server, use_cache=True)
+            llm.generate("q")
+            llm.generate("q")
+            # A blank must not have been written, so both calls hit the server.
+            self.assertEqual(len(server.chat_bodies()), 2)
+            llm.cache.close()
+
+    def test_null_content_refusal_does_not_raise_later(self):
+        with tempfile.TemporaryDirectory() as cache_dir, patch(
+            "octotools.engine.martllm.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            llm = engine(FakeMartLLM(), use_cache=True)
+            llm.generate("q")
+            llm.cache.close()
+
+    def test_png_and_webp_keep_their_media_type(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 8
+        webp = b"RIFF" + b"\x00" * 4 + b"WEBP" + b"0" * 8
+        jpeg = b"\xff\xd8\xff" + b"0" * 8
+        self.assertEqual(ChatMartLLM._sniff_image_mime(png), "image/png")
+        self.assertEqual(ChatMartLLM._sniff_image_mime(webp), "image/webp")
+        self.assertEqual(ChatMartLLM._sniff_image_mime(jpeg), "image/jpeg")
+        formatted = ChatMartLLM._format_content([png])
+        self.assertTrue(formatted[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+
 if __name__ == "__main__":
     unittest.main()
