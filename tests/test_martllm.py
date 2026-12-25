@@ -18,9 +18,10 @@ class Answer(BaseModel):
 class FakeMartLLM:
     """httpx transport standing in for api.martllm.com (no network)."""
 
-    def __init__(self, supported_parameters=None, reject_format=False):
+    def __init__(self, supported_parameters=None, reject_format=False, text_answer="plain"):
         self.supported_parameters = supported_parameters
         self.reject_format = reject_format
+        self.text_answer = text_answer
         self.requests = []
 
     def client(self):
@@ -36,7 +37,7 @@ class FakeMartLLM:
         body = json.loads(request.content)
         if body.get("response_format") and self.reject_format:
             return httpx.Response(400, json={"error": {"message": "bad request", "type": "invalid_request_error"}})
-        content = json.dumps({"value": "v"}) if body.get("response_format") else "plain"
+        content = json.dumps({"value": "v"}) if body.get("response_format") else self.text_answer
         return httpx.Response(200, json={
             "id": "c", "object": "chat.completion", "created": 0, "model": body["model"],
             "choices": [{"index": 0, "finish_reason": "stop",
@@ -47,8 +48,8 @@ class FakeMartLLM:
         return [json.loads(r.content) for r in self.requests if r.method == "POST"]
 
 
-def engine(server, **kwargs):
-    with patch.dict(os.environ, {"MARTLLM_API_KEY": "k"}):
+def engine(server, env=None, **kwargs):
+    with patch.dict(os.environ, {"MARTLLM_API_KEY": "k", **(env or {})}):
         return ChatMartLLM("martllm/deepseek/deepseek-v3.1", http_client=server.client(), **kwargs)
 
 
@@ -91,6 +92,56 @@ class MartLLMEngineTests(unittest.TestCase):
         with self.assertRaises(Exception):
             engine(server).generate("q", response_format=Answer)
         self.assertEqual(len(server.chat_bodies()), 1)
+
+    def test_text_fallback_returns_the_pydantic_model_when_the_text_is_matching_json(self):
+        # Relevant_Patch_Zoomer_Tool reads response.patch: a model without
+        # JSON-schema support must still hand it a PatchZoomerResponse.
+        server = FakeMartLLM(supported_parameters=["max_tokens"], reject_format=True,
+                             text_answer='```json\n{"value": "v"}\n```')
+        llm = engine(server)
+        self.assertEqual(llm.generate("q", response_format=Answer), Answer(value="v"))
+        # Later calls go straight to the text path: one request each.
+        self.assertEqual(llm.generate("q2", response_format=Answer), Answer(value="v"))
+        self.assertEqual(len(server.chat_bodies()), 3)
+        self.assertNotIn("response_format", server.chat_bodies()[-1])
+
+    def test_text_fallback_keeps_text_that_does_not_match_the_schema(self):
+        server = FakeMartLLM(supported_parameters=["max_tokens"], reject_format=True,
+                             text_answer='{"other": 1}')
+        self.assertEqual(engine(server).generate("q", response_format=Answer), '{"other": 1}')
+
+    def test_openai_org_and_project_from_the_environment_are_not_sent(self):
+        server = FakeMartLLM()
+        llm = engine(server, env={"OPENAI_ORG_ID": "org-x", "OPENAI_PROJECT_ID": "proj-x"})
+        llm.generate("q")
+        llm.generate("q", response_format=Answer)
+        self.assertTrue(server.requests)
+        for request in server.requests:
+            self.assertNotIn("openai-organization", request.headers)
+            self.assertNotIn("openai-project", request.headers)
+
+    def test_explicit_organization_is_kept(self):
+        llm = engine(FakeMartLLM(), organization="org-explicit")
+        self.assertEqual(llm.client.organization, "org-explicit")
+
+    def test_header_values_never_reach_the_disk_cache(self):
+        secret = "Bearer sk-secret-value"
+        with tempfile.TemporaryDirectory() as cache_dir, patch(
+            "octotools.engine.martllm.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            server = FakeMartLLM()
+            llm = engine(server, use_cache=True)
+            self.assertEqual(llm.generate("q", extra_headers={"Authorization": secret}), "plain")
+            # Same call again is a cache hit, a different header is not.
+            llm.generate("q", extra_headers={"Authorization": secret})
+            llm.generate("q", extra_headers={"Authorization": "Bearer other"})
+            self.assertEqual(len(server.chat_bodies()), 2)
+            keys = list(llm.cache.iterkeys())
+            self.assertEqual(len(keys), 2)
+            for key in keys:
+                self.assertNotIn("sk-secret-value", str(key))
+                self.assertNotIn("Bearer other", str(key))
+            llm.cache.close()
 
     def test_cache_file_is_named_for_martllm(self):
         with tempfile.TemporaryDirectory() as cache_dir, patch(
