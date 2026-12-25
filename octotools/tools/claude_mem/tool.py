@@ -21,26 +21,27 @@ _MAX_DEPTH = 25
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _DEFAULT_TIMEOUT = 10
 
-_PRIVATE_BLOCK_RE = re.compile(
-    r"<private\b[^>]*>(?:(?!</?private\b).)*?</private\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-_PRIVATE_UNCLOSED_RE = re.compile(r"<private\b[^>]*>[\s\S]*$", re.IGNORECASE)
+_MAX_PRIVATE_PASSES = 64
+_MAX_PRIVATE_ATTR_SCAN = 4096
+_PRIVATE_OPEN_CANDIDATE_RE = re.compile(r"<private(?=\s|>)", re.IGNORECASE)
+_PRIVATE_CLOSE_RE = re.compile(r"</private(?:\s[^<>]*)?>", re.IGNORECASE)
 _SECRET_PATTERNS = (
     (
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+            re.IGNORECASE,
         ),
         "[REDACTED_PRIVATE_KEY]",
     ),
-    (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GITHUB_TOKEN]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_GOOGLE_KEY]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\bxox[bpas]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}\b"), "Bearer [REDACTED_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9])"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9])"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[bpas]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{6,}(?![A-Za-z0-9._~+/=-])"), "Bearer [REDACTED_TOKEN]"),
 )
-_HASH_ID_RE = re.compile(r"(?:^|[\s\-(])#(\d+)\b")
+_USER_PROMPT_HEADING_RE = re.compile(r"\bUser Prompt\s+#\d+\b", re.IGNORECASE)
+_HASH_ID_RE = re.compile(r"(?:^|[\s\-(|])#(\d+)\b")
 
 
 def _no_netrc_auth(request: requests.PreparedRequest) -> requests.PreparedRequest:
@@ -76,17 +77,90 @@ def _validate_token(raw_token: str | None) -> str | None:
     return raw_token
 
 
-def redact_sensitive(text: str) -> tuple[str, int]:
-    """Strip nested <private> blocks iteratively and redact secret tokens."""
+def _find_private_opener_end(text: str, start: int) -> int:
+    n = len(text)
+    pos = start + 8
+    if pos >= n:
+        return -1
+    if text[pos] == ">":
+        return pos + 1
+    if not text[pos].isspace():
+        return -1
+    limit = min(n, pos + _MAX_PRIVATE_ATTR_SCAN)
+    quote: str | None = None
+    j = pos + 1
+    while j < limit:
+        ch = text[j]
+        if quote is None:
+            if ch == ">":
+                return j + 1
+            if ch == "<":
+                return -1
+            if ch in ('"', "'"):
+                quote = ch
+        elif ch == quote:
+            quote = None
+        j += 1
+    return -1
+
+
+def _strip_private_tags(text: str) -> tuple[str, int]:
     redactions = 0
     cleaned = text
-    while True:
-        cleaned, count = _PRIVATE_BLOCK_RE.subn("", cleaned)
+    for _ in range(_MAX_PRIVATE_PASSES):
+        ranges: list[tuple[int, int]] = []
+        stack: list[int] = []
+        pos = 0
+        n = len(cleaned)
+        while pos < n:
+            idx = cleaned.find("<", pos)
+            if idx == -1:
+                break
+            low_slice = cleaned[idx : idx + 10].lower()
+            if low_slice.startswith("</private"):
+                close_m = _PRIVATE_CLOSE_RE.match(cleaned, idx)
+                if close_m is not None:
+                    if stack:
+                        open_start = stack.pop()
+                        if not stack:
+                            ranges.append((open_start, close_m.end()))
+                    pos = close_m.end()
+                    continue
+            if low_slice.startswith("<private") and _PRIVATE_OPEN_CANDIDATE_RE.match(cleaned, idx):
+                end_pos = _find_private_opener_end(cleaned, idx)
+                if end_pos != -1:
+                    stack.append(idx)
+                    pos = end_pos
+                    continue
+            pos = idx + 1
+
+        if stack:
+            ranges.append((stack[0], n))
+
+        if ranges:
+            parts: list[str] = []
+            prev = 0
+            for start_i, end_i in ranges:
+                if start_i > prev:
+                    parts.append(cleaned[prev:start_i])
+                prev = max(prev, end_i)
+                redactions += 1
+            if prev < n:
+                parts.append(cleaned[prev:])
+            cleaned = "".join(parts)
+            continue
+
+        updated, count = _PRIVATE_CLOSE_RE.subn("", cleaned, count=1)
         if count == 0:
             break
+        cleaned = updated
         redactions += count
-    cleaned, unclosed_count = _PRIVATE_UNCLOSED_RE.subn("", cleaned)
-    redactions += unclosed_count
+    return cleaned, redactions
+
+
+def redact_sensitive(text: str) -> tuple[str, int]:
+    """Strip nested <private> blocks iteratively and redact secret tokens."""
+    cleaned, redactions = _strip_private_tags(text)
     for pattern, replacement in _SECRET_PATTERNS:
         cleaned, sec_count = pattern.subn(replacement, cleaned)
         redactions += sec_count
@@ -123,9 +197,10 @@ def redact_metadata(value: Any) -> tuple[Any, int]:
 def _parse_observation_ids(text: str) -> list[int]:
     seen: set[int] = set()
     ids: list[int] = []
-    for match in _HASH_ID_RE.finditer(text):
+    cleaned = _USER_PROMPT_HEADING_RE.sub("", text)
+    for match in _HASH_ID_RE.finditer(cleaned):
         obs_id = int(match.group(1))
-        if obs_id not in seen:
+        if obs_id > 0 and obs_id not in seen:
             seen.add(obs_id)
             ids.append(obs_id)
     return ids
@@ -139,7 +214,7 @@ def _filter_by_project(items: Any, project: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         item_project = item.get("project")
-        if item_project is not None and item_project != project:
+        if not isinstance(item_project, str) or item_project.strip() != project:
             continue
         filtered.append(item)
     return filtered
@@ -150,7 +225,13 @@ class Claude_Mem_Tool(BaseTool):
 
     load_with_all = False
 
-    def __init__(self, base_url: str | None = None, token: str | None = None):
+    def __init__(
+        self,
+        base_url: str | None = None,
+        token: str | None = None,
+        project: str | None = None,
+        allow_save: bool | None = None,
+    ):
         super().__init__(
             tool_name="Claude_Mem_Tool",
             tool_description=(
@@ -197,19 +278,40 @@ class Claude_Mem_Tool(BaseTool):
         )
         self._explicit_url = base_url
         self._explicit_token = token
-        self.default_project = (os.getenv("CLAUDE_MEM_PROJECT") or "").strip() or None
+        self._explicit_project = project
+        self._explicit_allow_save = allow_save
+        self._session = requests.Session()
+        self._session.trust_env = False
+        self._session.auth = _no_netrc_auth
+        self.default_project = self._validate_project(
+            project if project is not None else os.getenv("CLAUDE_MEM_PROJECT")
+        )
 
     def _resolve_config(self) -> tuple[str, str | None]:
         raw_url = self._explicit_url if self._explicit_url is not None else os.getenv("CLAUDE_MEM_URL")
         raw_token = self._explicit_token if self._explicit_token is not None else os.getenv("CLAUDE_MEM_TOKEN")
         return _validate_worker_url(raw_url), _validate_token(raw_token)
 
-    def _headers(self, token: str | None) -> dict[str, str]:
+    def _resolve_locked_project(self) -> tuple[str | None, str | None]:
+        raw = self._explicit_project if self._explicit_project is not None else os.getenv("CLAUDE_MEM_PROJECT")
+        if raw is None or raw == "":
+            return None, None
+        validated = self._validate_project(raw)
+        if validated is None:
+            return None, "CLAUDE_MEM_PROJECT must be a nonempty string without CR/LF."
+        return validated, None
+
+    def _is_save_allowed(self) -> bool:
+        if self._explicit_allow_save is not None:
+            return self._explicit_allow_save is True
+        return os.getenv("CLAUDE_MEM_ALLOW_SAVE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+    def _headers(self, token: str | None, *, include_auth: bool = True) -> dict[str, str]:
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
         }
-        if token is not None:
+        if include_auth and token is not None:
             headers["X-Claude-Mem-Token"] = token
             headers["Authorization"] = f"Bearer {token}"
         return headers
@@ -221,6 +323,7 @@ class Claude_Mem_Tool(BaseTool):
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        include_auth: bool = True,
     ) -> tuple[Any | None, dict[str, Any] | None]:
         try:
             base_url, token = self._resolve_config()
@@ -228,15 +331,16 @@ class Claude_Mem_Tool(BaseTool):
             return None, {"error": str(exc)}
 
         url = f"{base_url}{path}"
-        headers = self._headers(token)
+        headers = self._headers(token, include_auth=include_auth)
         try:
-            with requests.request(
+            with self._session.request(
                 method,
                 url,
                 params=params,
                 json=json_body,
                 headers=headers,
                 auth=_no_netrc_auth,
+                proxies={},
                 timeout=_DEFAULT_TIMEOUT,
                 allow_redirects=False,
                 stream=True,
@@ -264,7 +368,10 @@ class Claude_Mem_Tool(BaseTool):
     def _validate_project(project: str | None) -> str | None:
         if not isinstance(project, str) or not project.strip():
             return None
-        return project.strip()
+        cleaned = project.strip()
+        if "\r" in cleaned or "\n" in cleaned:
+            return None
+        return cleaned
 
     @staticmethod
     def _validate_int_range(value: Any, name: str, min_val: int, max_val: int) -> str | None:
@@ -273,7 +380,7 @@ class Claude_Mem_Tool(BaseTool):
         return None
 
     def _health(self) -> list[dict[str, Any]]:
-        data, err = self._request_json("GET", "/api/health")
+        data, err = self._request_json("GET", "/api/health", include_auth=False)
         if err is not None:
             return [err]
         if isinstance(data, dict):
@@ -297,7 +404,11 @@ class Claude_Mem_Tool(BaseTool):
             "format": "json",
         }
         if isinstance(obs_type, str) and obs_type.strip():
-            params["type"] = obs_type.strip()
+            cleaned_type = obs_type.strip()
+            if cleaned_type in {"observations", "sessions", "prompts", "all"}:
+                params["type"] = cleaned_type
+            else:
+                params["obs_type"] = cleaned_type
 
         data, err = self._request_json("GET", "/api/search", params=params)
         if err is not None:
@@ -309,15 +420,18 @@ class Claude_Mem_Tool(BaseTool):
         sessions = _filter_by_project(data.get("sessions"), project)
         prompts = _filter_by_project(data.get("prompts"), project)
         if observations or sessions or prompts:
+            obs_page = observations[:limit]
+            ses_page = sessions[:limit]
+            prm_page = prompts[:limit]
             return [
                 {
                     "source": "search",
                     "project": project,
                     "query": clean_query,
-                    "observations": observations[:limit],
-                    "sessions": sessions[:limit],
-                    "prompts": prompts[:limit],
-                    "totalResults": len(observations),
+                    "observations": obs_page,
+                    "sessions": ses_page,
+                    "prompts": prm_page,
+                    "totalResults": len(obs_page) + len(ses_page) + len(prm_page),
                 }
             ]
 
@@ -399,6 +513,16 @@ class Claude_Mem_Tool(BaseTool):
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     text_parts.append(block["text"])
         timeline_text = "\n".join(text_parts)
+        if data.get("isError") is True:
+            return [
+                {
+                    "source": "timeline",
+                    "project": project,
+                    "text": timeline_text,
+                    "observation_ids": [],
+                    "error": timeline_text or "Claude-Mem timeline returned an error.",
+                }
+            ]
         return [
             {
                 "source": "timeline",
@@ -482,16 +606,17 @@ class Claude_Mem_Tool(BaseTool):
         if "error" in obs_res[0]:
             return obs_res
 
-        return [
-            {
-                "source": "recall",
-                "project": project,
-                "query": first.get("query"),
-                "timeline": timeline_res[0].get("text", "") if "error" not in timeline_res[0] else "",
-                "observations": obs_res[0].get("observations", []),
-                "count": obs_res[0].get("count", 0),
-            }
-        ]
+        result: dict[str, Any] = {
+            "source": "recall",
+            "project": project,
+            "query": first.get("query"),
+            "timeline": timeline_res[0].get("text", "") if "error" not in timeline_res[0] else "",
+            "observations": obs_res[0].get("observations", []),
+            "count": obs_res[0].get("count", 0),
+        }
+        if "error" in timeline_res[0]:
+            result["timeline_error"] = timeline_res[0]["error"]
+        return [result]
 
     def _save(
         self,
@@ -501,6 +626,19 @@ class Claude_Mem_Tool(BaseTool):
         metadata: dict[str, Any] | None,
         cwd: str | None,
     ) -> list[dict[str, Any]]:
+        if not self._is_save_allowed():
+            return [
+                {
+                    "saved": False,
+                    "skipped": True,
+                    "project": project,
+                    "reason": "save is disabled by default (opt-in only).",
+                    "error": (
+                        "Persistent saves are disabled by default (opt-in only). "
+                        "Initialize Claude_Mem_Tool(allow_save=True) or set CLAUDE_MEM_ALLOW_SAVE=1."
+                    ),
+                }
+            ]
         if not isinstance(text, str) or not text.strip():
             return [{"error": "text must be a nonempty string."}]
         if title is not None and not isinstance(title, str):
@@ -546,6 +684,21 @@ class Claude_Mem_Tool(BaseTool):
         data, err = self._request_json("POST", "/api/memory/save", json_body=payload)
         if err is not None:
             return [err]
+        if isinstance(data, dict) and (
+            data.get("success") is False or data.get("saved") is False or data.get("ok") is False
+        ):
+            reason = str(data.get("reason") or data.get("error") or "Claude-Mem worker refused save.")
+            return [
+                {
+                    "saved": False,
+                    "skipped": bool(data.get("skipped", False)),
+                    "project": project,
+                    "redactions": total_redactions,
+                    "reason": reason,
+                    "error": reason,
+                    "response": data,
+                }
+            ]
         result = {"saved": True, "project": project, "redactions": total_redactions}
         if isinstance(data, dict):
             result["response"] = data
@@ -578,9 +731,26 @@ class Claude_Mem_Tool(BaseTool):
         if normalized_action not in {"search", "timeline", "get_observations", "recall", "save"}:
             return [{"error": "action must be one of: health, search, timeline, get_observations, recall, save."}]
 
-        resolved_project = self._validate_project(project if project is not None else self.default_project)
-        if resolved_project is None:
-            return [{"error": "project must be a nonempty string for strict project isolation."}]
+        locked_project, lock_err = self._resolve_locked_project()
+        if lock_err is not None:
+            return [{"error": lock_err}]
+        if locked_project is not None:
+            if project is not None:
+                requested = self._validate_project(project)
+                if requested != locked_project:
+                    return [
+                        {
+                            "error": (
+                                f"project is locked to configured project '{locked_project}'; "
+                                "cross-project access is denied."
+                            )
+                        }
+                    ]
+            resolved_project = locked_project
+        else:
+            resolved_project = self._validate_project(project)
+            if resolved_project is None:
+                return [{"error": "project must be a nonempty string for strict project isolation."}]
 
         if err_msg := self._validate_int_range(limit, "limit", 1, _MAX_LIMIT):
             return [{"error": err_msg}]
