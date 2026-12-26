@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 
+import openai
 import platformdirs
 from openai import OpenAI
 from pydantic import ValidationError
@@ -13,18 +14,14 @@ from .base import CachedEngine
 
 MARTLLM_DEFAULT_BASE_URL = "https://api.martllm.com/v1"
 
-# Sentinel: the cache was asked and had no usable answer.
-_MISS = object()
-
-
 class ChatMartLLM(ChatAtlasCloud):
     """MartLLM, an OpenAI-compatible API (https://martllm.com/docs?ref=agent:octotools).
 
     Model strings use the ``martllm/`` prefix followed by a MartLLM model id,
-    e.g. ``martllm/deepseek/deepseek-v3.1``. Request building, structured
-    output with its plain-text fallback and the cache are the same as the
-    other OpenAI-compatible engine (``ChatAtlasCloud``); only the endpoint, the
-    key and the model-catalog lookup differ.
+    e.g. ``martllm/deepseek/deepseek-v3.1``. Structured output with its
+    plain-text fallback follows the other OpenAI-compatible engine
+    (``ChatAtlasCloud``); ``generate`` adds a check of every reply, fresh or
+    cached, before it is returned or written to the cache.
     """
 
     def __init__(
@@ -146,81 +143,124 @@ class ChatMartLLM(ChatAtlasCloud):
 
     @staticmethod
     def _usable_text(text):
-        """False for text that is not worth returning or caching.
-
-        Truncated, filtered and whitespace-only replies reach here as ""; a
-        refusal may be None. They must not be cached and must not be handed back
-        as the solver's answer, but the generation is already paid for, so no
-        second request is made.
-        """
+        """False for None, a non-string or whitespace-only text: never cached."""
         if not isinstance(text, str):
             return False
         return bool(text.strip())
 
     def generate(self, content, system_prompt=None, temperature=0, max_tokens=4000,
                  top_p=0.99, response_format=None, **kwargs):
-        cached = self._cached_or_none(content, system_prompt, temperature,
-                                      max_tokens, top_p, response_format, kwargs)
-        if cached is not _MISS:
-            return cached
-        result = super().generate(content, system_prompt=system_prompt,
-                                  temperature=temperature, max_tokens=max_tokens,
-                                  top_p=top_p, response_format=response_format, **kwargs)
-        # A model without JSON-schema response_format answers on the plain-text
-        # path. When that text is JSON matching the requested Pydantic model,
-        # hand the caller the model it asked for (tools such as
-        # Relevant_Patch_Zoomer_Tool read attributes off it). Any other text
-        # (prose, a refusal) is returned unchanged, as callers that parse text
-        # themselves (the planner) expect.
-        if isinstance(result, str) and self._is_pydantic_format(response_format):
-            parsed = self._parse_json_text(result, response_format)
-            if parsed is not None:
-                return parsed
-        if self._usable_text(result) or not isinstance(result, str):
-            return result
-        # Nothing usable came back as text: a caller doing ``result.strip()``
-        # would fail on None, so hand it an empty string. A parsed model never
-        # reaches here because it is not a str.
-        return result if result is not None else ""
+        """The parent's flow, with every reply checked before it is returned or cached.
 
-    def _cached_or_none(self, content, system_prompt, temperature, max_tokens,
-                        top_p, response_format, kwargs):
-        """The cache lookup from the parent, run here to skip unusable hits.
-
-        Doing it outside ``super().generate`` is what lets a cached blank or
-        truncated reply be dropped instead of returned. Returns ``_MISS`` when
-        the caller should generate.
+        Fresh and cached replies go through the same steps: a text reply for a
+        Pydantic format that is wholly JSON matching the model comes back as that
+        model (and is cached as the model), anything else as text. Nothing that
+        is unusable (a refusal, a null or blank content) is ever cached, and a
+        reply cut at ``max_tokens`` or stopped by the content filter raises, so
+        partial text never becomes the solver's answer. No call here sends a
+        second generation request.
         """
-        if not self.use_cache:
-            return _MISS
-        prepared = content
         if isinstance(content, list):
-            prepared = self._format_content(content)
+            if not self.is_multimodal:
+                raise NotImplementedError(
+                    "Multimodal generation is only supported when is_multimodal=True."
+                )
+            content = self._format_content(content)
+        elif not isinstance(content, str):
+            raise ValueError(f"Unsupported input type: {type(content)}")
+
         sys_prompt = system_prompt or self.system_prompt
-        key = self._cache_key(sys_prompt, prepared, temperature, max_tokens,
-                              top_p, response_format, kwargs)
-        cached = self._check_cache(key)
+        pydantic_format = self._is_pydantic_format(response_format)
+        cache_key = self._cache_key(
+            sys_prompt, content, temperature, max_tokens, top_p, response_format, kwargs
+        )
+        if self.use_cache:
+            cached = self._from_cache(self._check_cache(cache_key), response_format)
+            if cached is not None:
+                return cached
+
+        params = dict(
+            model=self.model_string,
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": content},
+            ],
+            temperature=temperature,
+            max_tokens=max_tokens,
+            top_p=top_p,
+            **kwargs,
+        )
+
+        if pydantic_format and not self._structured_unsupported:
+            result = self._try_parse(params, response_format)
+            if isinstance(result, str):
+                return result  # refusal or empty stop: returned, never cached
+            if result is not None:
+                self._store(cache_key, {"parsed": result.model_dump_json()})
+                return result
+
+        # Text path: models without JSON-schema response_format, and
+        # non-Pydantic formats, which callers parse themselves.
+        text, usable = self._text_reply(params)
+        if not usable:
+            return text  # refusal text or "": returned, never cached
+        if pydantic_format:
+            # Tools such as Relevant_Patch_Zoomer_Tool read attributes off the
+            # answer, so a JSON reply matching the schema is the model.
+            parsed = self._parse_json_text(text, response_format)
+            if parsed is not None:
+                self._store(cache_key, {"parsed": parsed.model_dump_json()})
+                return parsed
+        self._store(cache_key, {"text": text})
+        return text
+
+    def _text_reply(self, params):
+        """``(text, usable)`` from one plain completion, its choice checked first.
+
+        ``finish_reason`` ``length`` and ``content_filter`` raise the same errors
+        the SDK's ``parse`` raises on the structured path. A refusal gives its
+        refusal text and a null or blank content gives "", both not usable: a
+        caller doing ``result.strip()`` gets a string, and neither is cached.
+        """
+        completion = self.client.chat.completions.create(**params)
+        choice = completion.choices[0]
+        if choice.finish_reason == "length":
+            raise openai.LengthFinishReasonError(completion=completion)
+        if choice.finish_reason == "content_filter":
+            raise openai.ContentFilterFinishReasonError()
+        message = choice.message
+        if getattr(message, "refusal", None):
+            return message.refusal, False
+        text = message.content or ""
+        return text, self._usable_text(text)
+
+    def _from_cache(self, cached, response_format):
+        """A cache entry handled like a fresh reply, or None when the caller should generate.
+
+        A text entry for a Pydantic format (as an earlier revision wrote it) is
+        parsed again, so a cache hit returns the same type as the first call.
+        """
         if cached is None:
-            return _MISS
-        if self._is_pydantic_format(response_format) and isinstance(cached, dict) and "parsed" in cached:
+            return None
+        if isinstance(cached, dict) and "parsed" in cached:
+            if not self._is_pydantic_format(response_format):
+                return None
             try:
                 return response_format.model_validate_json(cached["parsed"])
             except (ValidationError, ValueError):
-                return _MISS
+                return None
         text = cached["text"] if isinstance(cached, dict) else cached
-        if self._usable_text(text):
-            return text
-        return _MISS
+        if not self._usable_text(text):
+            return None
+        if self._is_pydantic_format(response_format):
+            parsed = self._parse_json_text(text, response_format)
+            if parsed is not None:
+                return parsed
+        return text
 
-    def _save_cache(self, prompt, response):
-        """Skip the write for a reply that is not worth keeping.
-
-        ``{"text": None}`` for a refusal with null content is what gave the
-        executor a ``TypeError`` on the second run of the same prompt.
-        """
-        if isinstance(response, dict) and "text" in response and not self._usable_text(response["text"]):
-            return
-        super()._save_cache(prompt, response)
+    def _store(self, key, entry):
+        if self.use_cache:
+            self._save_cache(key, entry)
 
     @staticmethod
     def _parse_json_text(text, response_format):

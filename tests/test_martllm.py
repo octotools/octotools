@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx
+import openai
 from pydantic import BaseModel
 
 from octotools.engine.factory import create_llm_engine
@@ -18,10 +19,13 @@ class Answer(BaseModel):
 class FakeMartLLM:
     """httpx transport standing in for api.martllm.com (no network)."""
 
-    def __init__(self, supported_parameters=None, reject_format=False, text_answer="plain"):
+    def __init__(self, supported_parameters=None, reject_format=False, text_answer="plain",
+                 finish_reason="stop", refusal=None):
         self.supported_parameters = supported_parameters
         self.reject_format = reject_format
         self.text_answer = text_answer
+        self.finish_reason = finish_reason
+        self.refusal = refusal
         self.requests = []
 
     def client(self):
@@ -38,10 +42,12 @@ class FakeMartLLM:
         if body.get("response_format") and self.reject_format:
             return httpx.Response(400, json={"error": {"message": "bad request", "type": "invalid_request_error"}})
         content = json.dumps({"value": "v"}) if body.get("response_format") else self.text_answer
+        message = {"role": "assistant", "content": content}
+        if self.refusal is not None:
+            message = {"role": "assistant", "content": None, "refusal": self.refusal}
         return httpx.Response(200, json={
             "id": "c", "object": "chat.completion", "created": 0, "model": body["model"],
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": content}}],
+            "choices": [{"index": 0, "finish_reason": self.finish_reason, "message": message}],
         })
 
     def chat_bodies(self):
@@ -193,8 +199,15 @@ class MartLLMReviewRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as cache_dir, patch(
             "octotools.engine.martllm.platformdirs.user_cache_dir", return_value=cache_dir
         ):
-            llm = engine(FakeMartLLM(), use_cache=True)
-            llm.generate("q")
+            server = FakeMartLLM(refusal="I can't help with that.")
+            llm = engine(server, use_cache=True)
+            for _ in range(2):
+                result = llm.generate("q")
+                self.assertEqual(result, "I can't help with that.")
+                result.strip()  # what the executor does with the reply
+            # The refusal was not cached: both calls reached the server.
+            self.assertEqual(len(server.chat_bodies()), 2)
+            self.assertEqual(list(llm.cache.iterkeys()), [])
             llm.cache.close()
 
     def test_png_and_webp_keep_their_media_type(self):
@@ -206,6 +219,56 @@ class MartLLMReviewRegressions(unittest.TestCase):
         self.assertEqual(ChatMartLLM._sniff_image_mime(jpeg), "image/jpeg")
         formatted = ChatMartLLM._format_content([png])
         self.assertTrue(formatted[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+
+class MartLLMSecondReviewRegressions(unittest.TestCase):
+    """The two cases from the maintainer review of 2026-12-26."""
+
+    def _cached_engine(self, cache_dir, server):
+        with patch("octotools.engine.martllm.platformdirs.user_cache_dir", return_value=cache_dir):
+            return engine(server, use_cache=True)
+
+    def test_length_and_content_filter_raise_once_and_are_not_cached(self):
+        for reason, error in (("length", openai.LengthFinishReasonError),
+                              ("content_filter", openai.ContentFilterFinishReasonError)):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as cache_dir:
+                server = FakeMartLLM(text_answer="partial ans", finish_reason=reason)
+                llm = self._cached_engine(cache_dir, server)
+                with self.assertRaises(error):
+                    llm.generate("q")
+                # One request only, and nothing written for the next run.
+                self.assertEqual(len(server.chat_bodies()), 1)
+                self.assertEqual(list(llm.cache.iterkeys()), [])
+                llm.cache.close()
+
+    def test_length_on_the_structured_text_fallback_raises(self):
+        server = FakeMartLLM(supported_parameters=["max_tokens"], reject_format=True,
+                             text_answer='{"value": "v', finish_reason="length")
+        with self.assertRaises(openai.LengthFinishReasonError):
+            engine(server).generate("q", response_format=Answer)
+
+    def test_cached_structured_fallback_keeps_its_type(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            server = FakeMartLLM(supported_parameters=["max_tokens"], reject_format=True,
+                                 text_answer='```json\n{"value": "v"}\n```')
+            llm = self._cached_engine(cache_dir, server)
+            first = llm.generate("q", response_format=Answer)
+            requests = len(server.chat_bodies())
+            second = llm.generate("q", response_format=Answer)
+            self.assertEqual(first, Answer(value="v"))
+            self.assertEqual(second, Answer(value="v"))
+            self.assertEqual(len(server.chat_bodies()), requests)  # second was a cache hit
+            llm.cache.close()
+
+    def test_a_text_entry_from_an_earlier_revision_is_parsed_on_a_hit(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            server = FakeMartLLM()
+            llm = self._cached_engine(cache_dir, server)
+            key = llm._cache_key(llm.system_prompt, "q", 0, 4000, 0.99, Answer, {})
+            llm._save_cache(key, {"text": '```json\n{"value": "old"}\n```'})
+            self.assertEqual(llm.generate("q", response_format=Answer), Answer(value="old"))
+            self.assertEqual(server.chat_bodies(), [])
+            llm.cache.close()
 
 
 if __name__ == "__main__":
