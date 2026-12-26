@@ -41,7 +41,8 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{6,}(?![A-Za-z0-9._~+/=-])"), "Bearer [REDACTED_TOKEN]"),
 )
 _USER_PROMPT_HEADING_RE = re.compile(r"\bUser Prompt\s+#\d+\b", re.IGNORECASE)
-_HASH_ID_RE = re.compile(r"(?:^|[\s\-(|])#(\d+)\b")
+_STRUCTURAL_LINE_ID_RE = re.compile(r"^\s*(?:(?:[-*•]|\d+\.)\s*)?(?:\*\*|\[)?#(\d+)\b")
+_STRUCTURAL_TABLE_ID_RE = re.compile(r"\|\s*(?:\*\*|\[)?#(\d+)(?:\*\*|\])?\s*(?=\|)")
 
 
 def _no_netrc_auth(request: requests.PreparedRequest) -> requests.PreparedRequest:
@@ -77,31 +78,35 @@ def _validate_token(raw_token: str | None) -> str | None:
     return raw_token
 
 
-def _find_private_opener_end(text: str, start: int) -> int:
+def _find_private_opener_end(text: str, start: int) -> tuple[int, bool]:
     n = len(text)
     pos = start + 8
     if pos >= n:
-        return -1
+        return -1, False
     if text[pos] == ">":
-        return pos + 1
+        return pos + 1, False
     if not text[pos].isspace():
-        return -1
+        return -1, False
     limit = min(n, pos + _MAX_PRIVATE_ATTR_SCAN)
     quote: str | None = None
+    saw_gt_in_quote = False
     j = pos + 1
     while j < limit:
         ch = text[j]
         if quote is None:
             if ch == ">":
-                return j + 1
+                return j + 1, False
             if ch == "<":
-                return -1
+                return -1, False
             if ch in ('"', "'"):
                 quote = ch
-        elif ch == quote:
-            quote = None
+        else:
+            if ch == ">":
+                saw_gt_in_quote = True
+            elif ch == quote:
+                quote = None
         j += 1
-    return -1
+    return -1, (j >= pos + _MAX_PRIVATE_ATTR_SCAN or (quote is not None and saw_gt_in_quote))
 
 
 def _strip_private_tags(text: str) -> tuple[str, int]:
@@ -127,7 +132,12 @@ def _strip_private_tags(text: str) -> tuple[str, int]:
                     pos = close_m.end()
                     continue
             if low_slice.startswith("<private") and _PRIVATE_OPEN_CANDIDATE_RE.match(cleaned, idx):
-                end_pos = _find_private_opener_end(cleaned, idx)
+                end_pos, hit_cap = _find_private_opener_end(cleaned, idx)
+                if hit_cap:
+                    outer = stack[0] if stack else idx
+                    stack.clear()
+                    ranges.append((outer, n))
+                    break
                 if end_pos != -1:
                     stack.append(idx)
                     pos = end_pos
@@ -155,6 +165,8 @@ def _strip_private_tags(text: str) -> tuple[str, int]:
             break
         cleaned = updated
         redactions += count
+    else:
+        raise ValueError("private-tag normalization exceeded pass limit")
     return cleaned, redactions
 
 
@@ -195,14 +207,22 @@ def redact_metadata(value: Any) -> tuple[Any, int]:
 
 
 def _parse_observation_ids(text: str) -> list[int]:
+    """Extract observation IDs strictly from structural index/timeline positions."""
     seen: set[int] = set()
     ids: list[int] = []
-    cleaned = _USER_PROMPT_HEADING_RE.sub("", text)
-    for match in _HASH_ID_RE.finditer(cleaned):
-        obs_id = int(match.group(1))
-        if obs_id > 0 and obs_id not in seen:
-            seen.add(obs_id)
-            ids.append(obs_id)
+    cleaned = _USER_PROMPT_HEADING_RE.sub("", text or "")
+    for line in cleaned.splitlines():
+        line_match = _STRUCTURAL_LINE_ID_RE.match(line)
+        if line_match is not None:
+            obs_id = int(line_match.group(1))
+            if obs_id > 0 and obs_id not in seen:
+                seen.add(obs_id)
+                ids.append(obs_id)
+        for table_match in _STRUCTURAL_TABLE_ID_RE.finditer(line):
+            obs_id = int(table_match.group(1))
+            if obs_id > 0 and obs_id not in seen:
+                seen.add(obs_id)
+                ids.append(obs_id)
     return ids
 
 
@@ -351,17 +371,28 @@ class Claude_Mem_Tool(BaseTool):
                         "status_code": response.status_code,
                         "error": f"Claude-Mem worker returned HTTP {response.status_code}.",
                     }
+                expected_length: int | None = None
+                content_length_raw = response.headers.get("Content-Length")
+                if content_length_raw is not None:
+                    try:
+                        expected_length = int(content_length_raw.strip())
+                    except ValueError:
+                        expected_length = None
+                    if expected_length is not None and expected_length > _MAX_RESPONSE_BYTES:
+                        return None, {"error": "Claude-Mem response exceeded 2 MiB."}
                 raw = bytearray()
                 for chunk in response.iter_content(chunk_size=16384):
                     raw.extend(chunk)
                     if len(raw) > _MAX_RESPONSE_BYTES:
                         return None, {"error": "Claude-Mem response exceeded 2 MiB."}
+                if expected_length is not None and len(raw) < expected_length:
+                    return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
                 import json
 
                 return json.loads(raw), None
         except requests.RequestException:
             return None, {"offline": True, "error": "Claude-Mem worker is unreachable."}
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return None, {"error": "Claude-Mem worker returned invalid JSON."}
 
     @staticmethod
@@ -446,7 +477,9 @@ class Claude_Mem_Tool(BaseTool):
                     "format": "index",
                 },
             )
-            if sem_err is None and isinstance(sem_data, dict):
+            if sem_err is not None:
+                return [sem_err]
+            if isinstance(sem_data, dict):
                 context_text = sem_data.get("context") or ""
                 if isinstance(context_text, str) and context_text.strip():
                     parsed_ids = _parse_observation_ids(context_text)[:limit]
@@ -648,16 +681,19 @@ class Claude_Mem_Tool(BaseTool):
         if cwd is not None and not isinstance(cwd, str):
             return [{"error": "cwd must be a string."}]
 
-        clean_text, text_redactions = redact_sensitive(text)
-        total_redactions = text_redactions
-        clean_title: str | None = None
-        if title is not None:
-            clean_title, title_redactions = redact_sensitive(title)
-            total_redactions += title_redactions
-        clean_metadata: dict[str, Any] | None = None
-        if metadata is not None:
-            clean_metadata, meta_redactions = redact_metadata(metadata)
-            total_redactions += meta_redactions
+        try:
+            clean_text, text_redactions = redact_sensitive(text)
+            total_redactions = text_redactions
+            clean_title: str | None = None
+            if title is not None:
+                clean_title, title_redactions = redact_sensitive(title)
+                total_redactions += title_redactions
+            clean_metadata: dict[str, Any] | None = None
+            if metadata is not None:
+                clean_metadata, meta_redactions = redact_metadata(metadata)
+                total_redactions += meta_redactions
+        except ValueError as exc:
+            return [{"saved": False, "skipped": True, "project": project, "error": str(exc)}]
 
         if not clean_text.strip():
             return [
@@ -734,23 +770,27 @@ class Claude_Mem_Tool(BaseTool):
         locked_project, lock_err = self._resolve_locked_project()
         if lock_err is not None:
             return [{"error": lock_err}]
-        if locked_project is not None:
-            if project is not None:
-                requested = self._validate_project(project)
-                if requested != locked_project:
-                    return [
-                        {
-                            "error": (
-                                f"project is locked to configured project '{locked_project}'; "
-                                "cross-project access is denied."
-                            )
-                        }
-                    ]
-            resolved_project = locked_project
-        else:
-            resolved_project = self._validate_project(project)
-            if resolved_project is None:
-                return [{"error": "project must be a nonempty string for strict project isolation."}]
+        if locked_project is None:
+            return [
+                {
+                    "error": (
+                        "CLAUDE_MEM_PROJECT (or Claude_Mem_Tool(project=...)) must be configured "
+                        "for strict project isolation."
+                    )
+                }
+            ]
+        if project is not None:
+            requested = self._validate_project(project)
+            if requested != locked_project:
+                return [
+                    {
+                        "error": (
+                            f"project is locked to configured project '{locked_project}'; "
+                            "cross-project access is denied."
+                        )
+                    }
+                ]
+        resolved_project = locked_project
 
         if err_msg := self._validate_int_range(limit, "limit", 1, _MAX_LIMIT):
             return [{"error": err_msg}]

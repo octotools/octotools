@@ -158,11 +158,28 @@ class ClaudeMemToolTests(unittest.TestCase):
 
     def test_fails_closed_when_project_is_missing_or_blank(self):
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url)
+            # 1) Unconfigured project (neither constructor project= nor CLAUDE_MEM_PROJECT) fails closed even if model supplies project
+            unconfigured = Claude_Mem_Tool(base_url=base_url, allow_save=True)
             for action in ("search", "timeline", "get_observations", "recall", "save"):
-                for bad_project in (None, "", "   \t\n"):
-                    with self.subTest(action=action, project=bad_project):
-                        result = tool.execute(
+                for model_project in (None, "", "   \t\n", "alpha", "beta"):
+                    with self.subTest(action=action, project=model_project):
+                        result = unconfigured.execute(
+                            action=action,
+                            project=model_project,
+                            query="auth",
+                            ids=[1],
+                            text="remember",
+                        )
+                        self.assertIn("error", result[0])
+                        self.assertIn("CLAUDE_MEM_PROJECT", result[0]["error"])
+            self.assertEqual(state.requests, [])
+
+            # 2) Configured project rejects blank/whitespace model overrides
+            configured = Claude_Mem_Tool(base_url=base_url, project="alpha", allow_save=True)
+            for action in ("search", "timeline", "get_observations", "recall", "save"):
+                for bad_project in ("", "   \t\n"):
+                    with self.subTest(configured_action=action, project=bad_project):
+                        result = configured.execute(
                             action=action,
                             project=bad_project,
                             query="auth",
@@ -174,7 +191,7 @@ class ClaudeMemToolTests(unittest.TestCase):
 
     def test_loopback_headers_auth_and_no_browser_origin_headers(self):
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url, token="local-secret-token")
+            tool = Claude_Mem_Tool(base_url=base_url, token="local-secret-token", project="alpha")
             health_res = tool.execute(action="health")
             self.assertEqual(health_res[0]["offline"], False)
             health_req = state.requests[0]
@@ -221,7 +238,7 @@ class ClaudeMemToolTests(unittest.TestCase):
                     tool = Claude_Mem_Tool(base_url=base_url, token=bad_token)
                     res = tool.execute(action="health")
                     self.assertIn("error", res[0])
-            tool = Claude_Mem_Tool(base_url=base_url)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
             self.assertIn("error", tool.execute(action="search", project="alpha", query="auth", limit=True)[0])
             self.assertIn("error", tool.execute(action="timeline", project="alpha", anchor=True)[0])
             self.assertIn("error", tool.execute(action="get_observations", project="alpha", ids=[True])[0])
@@ -234,7 +251,7 @@ class ClaudeMemToolTests(unittest.TestCase):
 
     def test_search_defensive_project_filter_and_semantic_fallback_threshold(self):
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
 
             # 1) Short query (<3 chars) must NOT invoke POST /api/context/semantic on empty hits
             res_short = tool.execute(action="search", project="alpha", query="ab")
@@ -276,7 +293,7 @@ class ClaudeMemToolTests(unittest.TestCase):
 
     def test_timeline_requires_mutually_exclusive_anchor_or_query(self):
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
 
             both = tool.execute(action="timeline", project="alpha", anchor=10, query="auth")
             neither = tool.execute(action="timeline", project="alpha")
@@ -300,7 +317,7 @@ class ClaudeMemToolTests(unittest.TestCase):
 
     def test_observations_batch_enforces_count_access_false_and_both_shapes(self):
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
 
             # Shape 1: JSON array
             state.batch_response = [
@@ -319,7 +336,7 @@ class ClaudeMemToolTests(unittest.TestCase):
 
     def test_recall_executes_three_step_progressive_disclosure(self):
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
             state.semantic_response = {"context": "- #42 JWT rotation decision", "count": 1}
             state.timeline_response = {"content": [{"type": "text", "text": "#41 ctx\n#42 JWT"}]}
             state.batch_response = {"observations": [{"id": 42, "project": "alpha", "text": "Rotate JWTs"}]}
@@ -368,7 +385,7 @@ class ClaudeMemToolTests(unittest.TestCase):
         self.assertNotIn("AIzaSyDummyKeyValue1234567890", dumped_meta)
 
         with start_loopback_worker() as (base_url, state):
-            tool = Claude_Mem_Tool(base_url=base_url, allow_save=True)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha", allow_save=True)
             res = tool.execute(
                 action="save",
                 project="alpha",
@@ -405,7 +422,7 @@ class ClaudeMemToolTests(unittest.TestCase):
     def test_offline_worker_degrades_gracefully(self):
         with start_loopback_worker() as (base_url, _):
             pass  # server immediately shut down -> closed port on 127.0.0.1
-        tool = Claude_Mem_Tool(base_url=base_url, allow_save=True)
+        tool = Claude_Mem_Tool(base_url=base_url, project="alpha", allow_save=True)
         for kwargs in (
             {"action": "health"},
             {"action": "search", "project": "alpha", "query": "auth"},
@@ -421,20 +438,44 @@ class ClaudeMemToolTests(unittest.TestCase):
     def test_executor_batch_runs_valid_and_invalid_calls(self):
         self.discover(["Claude_Mem_Tool"])
         executor = Executor("gpt-4o", available_tools=["Claude_Mem_Tool"])
-        with start_loopback_worker() as (base_url, _), tempfile.TemporaryDirectory() as cache_dir:
+        with start_loopback_worker() as (base_url, state), tempfile.TemporaryDirectory() as cache_dir:
             executor.set_query_cache_dir(cache_dir)
-            with patch.dict("os.environ", {"CLAUDE_MEM_URL": base_url}, clear=True):
+            # Without CLAUDE_MEM_PROJECT, Executor batch cannot read/write arbitrary projects
+            with patch.dict("os.environ", {"CLAUDE_MEM_URL": base_url, "CLAUDE_MEM_ALLOW_SAVE": "1"}, clear=True):
+                unconfigured_cmd = json.dumps(
+                    [
+                        {"action": "search", "project": "proj-a", "query": "auth"},
+                        {"action": "save", "project": "proj-b", "text": "cross-project write"},
+                        {"action": "health"},
+                    ]
+                )
+                unconf_res = executor.execute_tool_command("Claude_Mem_Tool", unconfigured_cmd)
+                self.assertIn("CLAUDE_MEM_PROJECT", unconf_res[0][0]["error"])
+                self.assertIn("CLAUDE_MEM_PROJECT", unconf_res[1][0]["error"])
+                self.assertEqual(unconf_res[2][0]["offline"], False)
+                self.assertEqual([r["path"] for r in state.requests], ["/api/health"])
+
+            # With CLAUDE_MEM_PROJECT set, Executor batch blocks other-project calls
+            state.requests.clear()
+            with patch.dict(
+                "os.environ",
+                {"CLAUDE_MEM_URL": base_url, "CLAUDE_MEM_PROJECT": "alpha", "CLAUDE_MEM_ALLOW_SAVE": "1"},
+                clear=True,
+            ):
                 command = json.dumps(
                     [
-                        {"action": "search", "project": "", "query": "auth"},
+                        {"action": "search", "project": "beta", "query": "auth"},
+                        {"action": "save", "project": "beta", "text": "cross-project write"},
                         {"action": "health"},
                     ]
                 )
                 results = executor.execute_tool_command("Claude_Mem_Tool", command)
         self.assertIsInstance(results, list)
-        self.assertEqual(len(results), 2)
-        self.assertIn("error", results[0][0])
-        self.assertEqual(results[1][0]["offline"], False)
+        self.assertEqual(len(results), 3)
+        self.assertIn("locked", results[0][0]["error"])
+        self.assertIn("locked", results[1][0]["error"])
+        self.assertEqual(results[2][0]["offline"], False)
+        self.assertEqual([r["path"] for r in state.requests], ["/api/health"])
 
     def test_lupantech_review_fixes(self):
         # 1. Environment proxy inheritance is disabled (proxy never sees token or memory payload)
@@ -451,65 +492,67 @@ class ClaudeMemToolTests(unittest.TestCase):
                 },
                 clear=True,
             ):
-                tool = Claude_Mem_Tool(base_url=base_url, token="tok-proxy-check", allow_save=True)
+                tool = Claude_Mem_Tool(base_url=base_url, token="tok-proxy-check", project="alpha", allow_save=True)
                 saved = tool.execute(action="save", project="alpha", text="Secret memory body")
                 self.assertTrue(saved[0]["saved"])
             self.assertEqual(proxy_state.requests, [])
             self.assertEqual(len(state.requests), 1)
 
         # 2. Configured project locks reads/writes outside model-controlled args & rejects missing/null project rows
-        with start_loopback_worker() as (base_url, state):
-            with patch.dict("os.environ", {"CLAUDE_MEM_PROJECT": "alpha"}, clear=True):
-                locked_tool = Claude_Mem_Tool(base_url=base_url)
-                for action in ("search", "timeline", "get_observations", "recall", "save"):
-                    denied = locked_tool.execute(
-                        action=action,
-                        project="beta",
-                        query="auth",
-                        ids=[1],
-                        text="cross-project write",
-                    )
-                    self.assertIn("locked", denied[0]["error"])
-                self.assertEqual(state.requests, [])
+        with (
+            start_loopback_worker() as (base_url, state),
+            patch.dict("os.environ", {"CLAUDE_MEM_PROJECT": "alpha"}, clear=True),
+        ):
+            locked_tool = Claude_Mem_Tool(base_url=base_url)
+            for action in ("search", "timeline", "get_observations", "recall", "save"):
+                denied = locked_tool.execute(
+                    action=action,
+                    project="beta",
+                    query="auth",
+                    ids=[1],
+                    text="cross-project write",
+                )
+                self.assertIn("locked", denied[0]["error"])
+            self.assertEqual(state.requests, [])
 
-                # Missing project arg uses locked project 'alpha'
-                state.search_response = {
-                    "observations": [
-                        {"id": 10, "project": "alpha", "title": "Keep"},
-                        {"id": 11, "title": "Missing project"},
-                        {"id": 12, "project": None, "title": "Null project"},
-                        {"id": 13, "project": "beta", "title": "Other project"},
-                    ],
-                    "sessions": [
-                        {"id": 20, "project": "alpha"},
-                        {"id": 21, "project": None},
-                    ],
-                    "prompts": [
-                        {"id": 30, "project": "alpha"},
-                        {"id": 31},
-                    ],
-                }
-                search_res = locked_tool.execute(action="search", query="auth")
-                self.assertEqual([o["id"] for o in search_res[0]["observations"]], [10])
-                self.assertEqual([s["id"] for s in search_res[0]["sessions"]], [20])
-                self.assertEqual([p["id"] for p in search_res[0]["prompts"]], [30])
-                # 5. totalResults counts observations + sessions + prompts consistently
-                self.assertEqual(search_res[0]["totalResults"], 3)
+            # Missing project arg uses locked project 'alpha'
+            state.search_response = {
+                "observations": [
+                    {"id": 10, "project": "alpha", "title": "Keep"},
+                    {"id": 11, "title": "Missing project"},
+                    {"id": 12, "project": None, "title": "Null project"},
+                    {"id": 13, "project": "beta", "title": "Other project"},
+                ],
+                "sessions": [
+                    {"id": 20, "project": "alpha"},
+                    {"id": 21, "project": None},
+                ],
+                "prompts": [
+                    {"id": 30, "project": "alpha"},
+                    {"id": 31},
+                ],
+            }
+            search_res = locked_tool.execute(action="search", query="auth")
+            self.assertEqual([o["id"] for o in search_res[0]["observations"]], [10])
+            self.assertEqual([s["id"] for s in search_res[0]["sessions"]], [20])
+            self.assertEqual([p["id"] for p in search_res[0]["prompts"]], [30])
+            # 5. totalResults counts observations + sessions + prompts consistently
+            self.assertEqual(search_res[0]["totalResults"], 3)
 
-                state.batch_response = {
-                    "observations": [
-                        {"id": 10, "project": "alpha", "text": "OK"},
-                        {"id": 11, "text": "Missing project"},
-                        {"id": 12, "project": None, "text": "Null project"},
-                    ]
-                }
-                batch_res = locked_tool.execute(action="get_observations", ids=[10, 11, 12])
-                self.assertEqual([o["id"] for o in batch_res[0]["observations"]], [10])
+            state.batch_response = {
+                "observations": [
+                    {"id": 10, "project": "alpha", "text": "OK"},
+                    {"id": 11, "text": "Missing project"},
+                    {"id": 12, "project": None, "text": "Null project"},
+                ]
+            }
+            batch_res = locked_tool.execute(action="get_observations", ids=[10, 11, 12])
+            self.assertEqual([o["id"] for o in batch_res[0]["observations"]], [10])
 
         # 3. Worker 2xx refusal ({"success": false, "skipped": true, "reason": "project_excluded"}) propagates
         with start_loopback_worker() as (base_url, state):
             state.save_response = {"success": False, "skipped": True, "reason": "project_excluded"}
-            tool = Claude_Mem_Tool(base_url=base_url, allow_save=True)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha", allow_save=True)
             refused = tool.execute(action="save", project="alpha", text="Decision")
             self.assertFalse(refused[0]["saved"])
             self.assertTrue(refused[0]["skipped"])
@@ -522,18 +565,42 @@ class ClaudeMemToolTests(unittest.TestCase):
                 "isError": True,
                 "content": [{"type": "text", "text": "Observation #999 not found"}],
             }
-            tool = Claude_Mem_Tool(base_url=base_url)
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
             tl_err = tool.execute(action="timeline", project="alpha", anchor=999)
             self.assertEqual(tl_err[0]["observation_ids"], [])
             self.assertIn("not found", tl_err[0]["error"])
 
             state.timeline_response = {
-                "content": [{"type": "text", "text": "User Prompt #1\n| #201 | A |\n| #203 | B |"}]
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "User Prompt #1\n| #201 | Fix PR #79 |\n| 10:00 | #203 | Follow-up #44 |",
+                    }
+                ]
             }
             tl_ok = tool.execute(action="timeline", project="alpha", anchor=201)
             self.assertEqual(tl_ok[0]["observation_ids"], [201, 203])
 
-        # Extra redaction edge cases: stray </private>, '<' in quoted attr, Markdown _sk-..._
+        # 6. Structural observation ID parsing ignores inline numbers in titles/prose (e.g. "- #17 Fix PR #79")
+        with start_loopback_worker() as (base_url, state):
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
+            state.semantic_response = {
+                "context": "## Relevant Past Work\n- #17 Fix PR #79\n- #23 Change job #88",
+                "count": 2,
+            }
+            state.timeline_response = {"content": [{"type": "text", "text": "- #17 Fix PR #79\n- #23 Change job"}]}
+            state.batch_response = {
+                "observations": [
+                    {"id": 17, "project": "alpha", "text": "Fix PR #79"},
+                    {"id": 23, "project": "alpha", "text": "Change job"},
+                ]
+            }
+            recall_res = tool.execute(action="recall", query="Fix PR job", limit=2)
+            batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
+            self.assertEqual(batch_reqs[0]["body"]["ids"], [17, 23])
+            self.assertEqual([o["id"] for o in recall_res[0]["observations"]], [17, 23])
+
+        # Extra redaction edge cases: stray </private>, '<' in quoted attr, oversized attr fail-closed, Markdown _sk-..._
         edge_text = (
             'keep <pri</private>vate>LEAK1</private> '
             '<private reason="x<y">LEAK2</private> '
@@ -543,11 +610,17 @@ class ClaudeMemToolTests(unittest.TestCase):
         self.assertNotIn("LEAK1", cleaned_edge)
         self.assertNotIn("LEAK2", cleaned_edge)
         self.assertNotIn("supersecretkey123456", cleaned_edge)
+        oversized, _ = redact_sensitive('<private reason="' + "x" * 5000 + '">PRIVATE</private>')
+        self.assertNotIn("PRIVATE", oversized)
+        unclosed_q, _ = redact_sensitive('<private x="unclosed>SECRET')
+        self.assertEqual(unclosed_q, "")
+        unclosed_keep, _ = redact_sensitive('keep <private x="unclosed>SECRET')
+        self.assertEqual(unclosed_keep, "keep ")
 
     def test_save_is_opt_in_only_by_default(self):
         with start_loopback_worker() as (base_url, state):
             # Default tool refuses save cleanly without making any HTTP request
-            default_tool = Claude_Mem_Tool(base_url=base_url)
+            default_tool = Claude_Mem_Tool(base_url=base_url, project="projA")
             refused = default_tool.execute(action="save", project="projA", text="Hello world")
             self.assertFalse(refused[0]["saved"])
             self.assertTrue(refused[0]["skipped"])
@@ -567,7 +640,7 @@ class ClaudeMemToolTests(unittest.TestCase):
             self.assertEqual(len(state.requests), 1)
             self.assertEqual(state.requests[0]["path"], "/api/memory/save")
 
-            explicit_tool = Claude_Mem_Tool(base_url=base_url, allow_save=True)
+            explicit_tool = Claude_Mem_Tool(base_url=base_url, project="projA", allow_save=True)
             explicit_saved = explicit_tool.execute(action="save", project="projA", text="Hello explicit opt-in")
             self.assertTrue(explicit_saved[0]["saved"])
             self.assertEqual(len(state.requests), 2)
