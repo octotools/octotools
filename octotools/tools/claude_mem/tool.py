@@ -40,9 +40,20 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?<![A-Za-z0-9])xox[bpas]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])"), "[REDACTED_SLACK_TOKEN]"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{6,}(?![A-Za-z0-9._~+/=-])"), "Bearer [REDACTED_TOKEN]"),
 )
-_USER_PROMPT_HEADING_RE = re.compile(r"\bUser Prompt\s+#\d+\b", re.IGNORECASE)
-_STRUCTURAL_LINE_ID_RE = re.compile(r"^\s*(?:(?:[-*•]|\d+\.)\s*)?(?:\*\*|\[)?#(\d+)\b")
-_STRUCTURAL_TABLE_ID_RE = re.compile(r"\|\s*(?:\*\*|\[)?#(\d+)(?:\*\*|\])?\s*(?=\|)")
+_USER_PROMPT_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*|\*\*|💬\s*)*.*?\bUser\s+Prompt\s*#\d+\b", re.IGNORECASE)
+_TIMELINE_BOUNDARY_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+(?!User\s+Prompt\b)|---+|___+|\*\*\*|"
+    r"(?:\*\*)?Observation\s+#\d+|\|\s*(?:ID|Time|Date|#)\s*\|)",
+    re.IGNORECASE,
+)
+_SEMANTIC_INDEX_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d+)\b")
+_TIMELINE_LINE_ID_RE = re.compile(
+    r"^\s*(?:(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d+)\b"
+    r"|\bObservation\s+#(\d+)\b"
+    r"|#(\d+)\s+\S)"
+)
+_TABLE_CELL_ID_RE = re.compile(r"^(?:\*\*|\[)?#(\d+)(?:\*\*|\])?$")
+_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
 
 
 def _no_netrc_auth(request: requests.PreparedRequest) -> requests.PreparedRequest:
@@ -206,20 +217,94 @@ def redact_metadata(value: Any) -> tuple[Any, int]:
     return value, 0
 
 
-def _parse_observation_ids(text: str) -> list[int]:
-    """Extract observation IDs strictly from structural index/timeline positions."""
+def _parse_semantic_index_ids(text: str) -> list[int]:
+    """Extract only the leading observation ID from semantic index entries."""
     seen: set[int] = set()
     ids: list[int] = []
-    cleaned = _USER_PROMPT_HEADING_RE.sub("", text or "")
-    for line in cleaned.splitlines():
-        line_match = _STRUCTURAL_LINE_ID_RE.match(line)
+    for line in (text or "").splitlines():
+        if _USER_PROMPT_HEADING_RE.match(line):
+            continue
+        stripped = line.strip()
+        if stripped.startswith("|") and not _TABLE_SEP_RE.match(stripped):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if cells:
+                cell_match = _TABLE_CELL_ID_RE.match(cells[0])
+                if cell_match is not None:
+                    obs_id = int(cell_match.group(1))
+                    if obs_id > 0 and obs_id not in seen:
+                        seen.add(obs_id)
+                        ids.append(obs_id)
+            continue
+        line_match = _SEMANTIC_INDEX_LINE_RE.match(line)
         if line_match is not None:
             obs_id = int(line_match.group(1))
             if obs_id > 0 and obs_id not in seen:
                 seen.add(obs_id)
                 ids.append(obs_id)
-        for table_match in _STRUCTURAL_TABLE_ID_RE.finditer(line):
-            obs_id = int(table_match.group(1))
+    return ids
+
+
+def _parse_timeline_ids(text: str) -> list[int]:
+    """Extract observation IDs strictly from timeline observation row ID columns."""
+    seen: set[int] = set()
+    ids: list[int] = []
+    in_user_prompt = False
+    table_id_col: int | None = None
+
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            table_id_col = None
+            continue
+        if _USER_PROMPT_HEADING_RE.match(line):
+            in_user_prompt = True
+            table_id_col = None
+            continue
+        if in_user_prompt:
+            if _TIMELINE_BOUNDARY_RE.match(line) or stripped.startswith("|"):
+                in_user_prompt = False
+            else:
+                continue
+
+        if stripped.startswith("|"):
+            if _TABLE_SEP_RE.match(stripped):
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            header_idx = next(
+                (idx for idx, cell in enumerate(cells) if cell.lower() in {"id", "#"}),
+                None,
+            )
+            if header_idx is not None and any(
+                c.lower() in {"title", "time", "date", "type", "summary"} for c in cells
+            ):
+                table_id_col = header_idx
+                continue
+
+            if table_id_col is not None and table_id_col < len(cells):
+                cell_match = _TABLE_CELL_ID_RE.match(cells[table_id_col])
+                if cell_match is not None:
+                    obs_id = int(cell_match.group(1))
+                    if obs_id > 0 and obs_id not in seen:
+                        seen.add(obs_id)
+                        ids.append(obs_id)
+                continue
+
+            # Headerless timeline table row: inspect only the ID column position (col 0 or col 1 after timestamp)
+            for idx in range(min(2, len(cells))):
+                cell_match = _TABLE_CELL_ID_RE.match(cells[idx])
+                if cell_match is not None:
+                    obs_id = int(cell_match.group(1))
+                    if obs_id > 0 and obs_id not in seen:
+                        seen.add(obs_id)
+                        ids.append(obs_id)
+                    break
+            continue
+
+        table_id_col = None
+        line_match = _TIMELINE_LINE_ID_RE.match(line)
+        if line_match is not None:
+            raw_id = line_match.group(1) or line_match.group(2) or line_match.group(3)
+            obs_id = int(raw_id)
             if obs_id > 0 and obs_id not in seen:
                 seen.add(obs_id)
                 ids.append(obs_id)
@@ -482,7 +567,7 @@ class Claude_Mem_Tool(BaseTool):
             if isinstance(sem_data, dict):
                 context_text = sem_data.get("context") or ""
                 if isinstance(context_text, str) and context_text.strip():
-                    parsed_ids = _parse_observation_ids(context_text)[:limit]
+                    parsed_ids = _parse_semantic_index_ids(context_text)[:limit]
                     return [
                         {
                             "source": "semantic",
@@ -561,7 +646,7 @@ class Claude_Mem_Tool(BaseTool):
                 "source": "timeline",
                 "project": project,
                 "text": timeline_text,
-                "observation_ids": _parse_observation_ids(timeline_text),
+                "observation_ids": _parse_timeline_ids(timeline_text),
             }
         ]
 

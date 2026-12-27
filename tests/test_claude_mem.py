@@ -581,24 +581,48 @@ class ClaudeMemToolTests(unittest.TestCase):
             tl_ok = tool.execute(action="timeline", project="alpha", anchor=201)
             self.assertEqual(tl_ok[0]["observation_ids"], [201, 203])
 
-        # 6. Structural observation ID parsing ignores inline numbers in titles/prose (e.g. "- #17 Fix PR #79")
+        # 6. Separate semantic index & timeline ID parsing ignores pipe/title/multiline-prompt #numbers
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
             state.semantic_response = {
-                "context": "## Relevant Past Work\n- #17 Fix PR #79\n- #23 Change job #88",
+                "context": (
+                    "## Relevant Past Work\n"
+                    "- #17 Release notes | #79 | Ready\n"
+                    "- #23 Change job #88"
+                ),
                 "count": 2,
             }
-            state.timeline_response = {"content": [{"type": "text", "text": "- #17 Fix PR #79\n- #23 Change job"}]}
+            state.timeline_response = {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "### User Prompt #1\n"
+                            "Investigate these issues:\n"
+                            "- #79\n"
+                            "- #88\n\n"
+                            "| ID | Title | Time |\n"
+                            "|---|---|---|\n"
+                            "| #17 | #79 | 10:00 |\n"
+                            "| #23 | Change job | 10:05 |\n"
+                            "#79"
+                        ),
+                    }
+                ]
+            }
             state.batch_response = {
                 "observations": [
-                    {"id": 17, "project": "alpha", "text": "Fix PR #79"},
+                    {"id": 17, "project": "alpha", "text": "Release notes | #79 | Ready"},
                     {"id": 23, "project": "alpha", "text": "Change job"},
                 ]
             }
-            recall_res = tool.execute(action="recall", query="Fix PR job", limit=2)
+            recall_res = tool.execute(action="recall", query="Release notes job", limit=2)
             batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
             self.assertEqual(batch_reqs[0]["body"]["ids"], [17, 23])
             self.assertEqual([o["id"] for o in recall_res[0]["observations"]], [17, 23])
+
+            tl_only = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_only[0]["observation_ids"], [17, 23])
 
         # Extra redaction edge cases: stray </private>, '<' in quoted attr, oversized attr fail-closed, Markdown _sk-..._
         edge_text = (
