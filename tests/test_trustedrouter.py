@@ -1,7 +1,9 @@
+import functools
 import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -62,8 +64,12 @@ class FakeTrustedRouter:
 
 
 def engine(server, env=None, **kwargs):
-    with patch.dict(os.environ, {"TRUSTEDROUTER_API_KEY": "k", **(env or {})}):
-        return ChatTrustedRouter(f"trustedrouter/{MODEL}", http_client=server.client(), **kwargs)
+    """An engine whose SDK client talks to ``server``, as if it had made its own httpx client."""
+    sdk = functools.partial(openai.OpenAI, http_client=server.client())
+    with patch.dict(os.environ, {"TRUSTEDROUTER_API_KEY": "k", **(env or {})}), patch(
+        "octotools.engine.trustedrouter.OpenAI", sdk if "http_client" not in kwargs else openai.OpenAI
+    ):
+        return ChatTrustedRouter(f"trustedrouter/{MODEL}", **kwargs)
 
 
 class TrustedRouterEngineTests(unittest.TestCase):
@@ -143,6 +149,133 @@ class TrustedRouterEngineTests(unittest.TestCase):
             self.assertEqual(llm.generate("q"), "plain")  # cache hit
             self.assertEqual(len(server.chat_requests()), 2)
             llm.cache.close()
+
+    def cached_answers(self, cache_dir, *configurations):
+        """How many requests each configuration made, all on one cache directory."""
+        counts = []
+        for configuration in configurations:
+            server = FakeTrustedRouter()
+            with patch("octotools.engine.trustedrouter.platformdirs.user_cache_dir", return_value=cache_dir):
+                llm = engine(server, use_cache=True, **configuration)
+            self.assertEqual(llm.generate("q"), "plain")
+            counts.append(len(server.chat_requests()))
+            llm.cache.close()
+        for file in Path(cache_dir).rglob("*"):
+            if file.is_file():
+                self.assertNotIn(b"secret", file.read_bytes())
+        return counts
+
+    def test_same_configuration_shares_the_cache(self):
+        same = {"env": {"TRUSTEDROUTER_API_KEY": "secret-1"}, "organization": "secret-org",
+                "project": "secret-proj", "default_headers": {"X-Route": "secret-a"}}
+        with tempfile.TemporaryDirectory() as cache_dir:
+            self.assertEqual(self.cached_answers(cache_dir, same, dict(same)), [1, 0])
+
+    def test_header_order_and_case_do_not_split_the_cache(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            self.assertEqual(self.cached_answers(
+                cache_dir,
+                {"default_headers": {"X-Route": "a", "X-Extra": "1"}},
+                {"default_headers": {"x-extra": "1", "x-route": "a"}},
+            ), [1, 0])
+
+    def test_another_client_does_not_get_the_cached_answer(self):
+        others = {
+            "api key": {"env": {"TRUSTEDROUTER_API_KEY": "secret-2"}},
+            "organization": {"organization": "secret-org"},
+            "project": {"project": "secret-proj"},
+            "routing header": {"default_headers": {"X-Route": "secret-b"}},
+            "title": {"default_headers": {"x-title": "custom-app"}},
+            "query": {"default_query": {"route": "secret-b"}},
+            "address": {"env": {"TRUSTEDROUTER_API_BASE": "https://user:secret@example.test/v1"}},
+            "user agent": {"default_headers": {"User-Agent": "secret-agent"}},
+        }
+        for name, other in others.items():
+            with self.subTest(changed=name), tempfile.TemporaryDirectory() as cache_dir:
+                self.assertEqual(self.cached_answers(cache_dir, {}, other, {}, other), [1, 1, 0, 0])
+
+    def test_a_changed_client_is_noticed_after_construction(self):
+        with tempfile.TemporaryDirectory() as cache_dir, patch(
+            "octotools.engine.trustedrouter.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            server = FakeTrustedRouter()
+            llm = engine(server, use_cache=True)
+            llm.generate("q")
+            llm.client.api_key = "another"
+            llm.generate("q")
+            self.assertEqual(len(server.chat_requests()), 2)
+            llm.cache.close()
+
+    def test_no_cache_for_a_client_that_cannot_be_read(self):
+        # Credentials, cookies and hooks of a caller's httpx client, or a client put in later.
+        with tempfile.TemporaryDirectory() as cache_dir, patch(
+            "octotools.engine.trustedrouter.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            server = FakeTrustedRouter()
+            for user in ("a", "b"):
+                llm = engine(server, use_cache=True, http_client=httpx.Client(
+                    transport=httpx.MockTransport(server), auth=(user, "secret")))
+                self.assertEqual(llm.generate("q"), "plain")
+                self.assertEqual(list(llm.cache.iterkeys()), [])
+                llm.cache.close()
+            self.assertEqual(len(server.chat_requests()), 2)
+            llm = engine(server, use_cache=True)
+            llm.generate("q")
+            llm.client = llm.client.with_options(http_client=server.client())
+            llm.generate("q")
+            self.assertEqual(len(server.chat_requests()), 4)
+            llm.cache.close()
+
+    def test_values_are_told_apart_as_they_are_sent(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            self.assertEqual(self.cached_answers(
+                cache_dir, {"default_query": {"route": True}}, {"default_query": {"route": "True"}},
+                {"default_headers": {"X-Route": b"a"}}, {"default_headers": {"X-Route": b"b"}}), [1, 1, 1, 1])
+
+    def test_query_of_one_call_is_kept_apart_and_off_the_disk(self):
+        with tempfile.TemporaryDirectory() as cache_dir, patch(
+            "octotools.engine.trustedrouter.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            server = FakeTrustedRouter()
+            llm = engine(server, use_cache=True)
+            for token in ("secret-1", "secret-2", "secret-1"):
+                llm.generate("q", extra_query={"token": token})
+            self.assertEqual(len(server.chat_requests()), 2)
+            llm.cache.close()
+            for file in Path(cache_dir).rglob("*"):
+                if file.is_file():
+                    self.assertNotIn(b"secret", file.read_bytes())
+
+    def test_one_title_reaches_the_server(self):
+        for default, extra, want in (
+            (None, None, "OctoTools"),
+            ({"x-title": "custom-app"}, None, "custom-app"),
+            ({"X-TITLE": "custom-app"}, None, "custom-app"),
+            (None, {"x-title": "one-call"}, "one-call"),
+            ({"x-title": "custom-app"}, {"X-Title": "one-call"}, "one-call"),
+            ({"X-Title": "first", "x-title": "second"}, None, "second"),
+            (None, {"X-Title": "first", "x-title": "second"}, "second"),
+        ):
+            with self.subTest(default=default, extra=extra):
+                server = FakeTrustedRouter()
+                llm = engine(server, default_headers=default)
+                llm.generate("q", **({"extra_headers": extra} if extra else {}))
+                (request,) = server.chat_requests()
+                self.assertEqual(request.headers.get_list("x-title"), [want])
+
+    def test_one_authorization_reaches_the_server(self):
+        server = FakeTrustedRouter()
+        engine(server, default_headers={"authorization": "Bearer mine"}).generate("q")
+        (request,) = server.chat_requests()
+        self.assertEqual(request.headers.get_list("authorization"), ["Bearer mine"])
+
+    def test_every_header_of_the_sdk_can_be_replaced_in_lowercase(self):
+        for name in engine(FakeTrustedRouter()).client.default_headers:
+            with self.subTest(name):
+                server = FakeTrustedRouter()
+                engine(server, default_headers={name.lower(): "mine"}).generate("q")
+                (request,) = server.chat_requests()
+                self.assertEqual(request.headers.get_list(name), ["mine"])
 
 
 if __name__ == "__main__":
