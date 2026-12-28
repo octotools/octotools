@@ -111,13 +111,16 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 | Atlas Cloud | Any Atlas Cloud LLM via `atlascloud/provider/model-name` (e.g., `atlascloud/google/gemini-3.5-flash`). | Same as multi-modal column. | [Atlas Cloud Models](https://api.atlascloud.ai/api/v1/models) |
 | MartLLM | Any MartLLM chat model via `martllm/provider/model-name` (e.g., `martllm/deepseek/deepseek-v3.1`). | Any MartLLM model that takes images (e.g., `martllm/google/gemini-3.7-flash`). | [MartLLM Models](https://martllm.com/models?ref=agent:octotools) |
 | TrustedRouter | Any TrustedRouter chat model that takes images, via `trustedrouter/provider/model-name` (e.g., `trustedrouter/google/gemini-3.8-flash`). | Any TrustedRouter chat model (e.g., `trustedrouter/deepseek/deepseek-v4-flash`). | [TrustedRouter Models](https://trustedrouter.com/models?utm_source=octotools) |
+| Infer | Infer routes that take images via `infer/<model>:<route>`; today those are the `official` routes (e.g., `infer/grok-4.7:official`). | Any Infer chat model via `infer/<model>:<route>`, where the route is `low-cost`, `balanced`, `stable` or `official` (e.g., `infer/grok-4.7:low-cost`). | [Infer Models](https://infer.flow7.org/models) |
 | Xindu | Use an image-capable model with the `xindu/` prefix. | `xindu/gpt-6.3-astra`, `xindu/claude-opus-5-6` | [Get an API key](https://xindu.xyz) |
 | Ollama | Any model supported by Ollama, such as `DeepSeek-R1`, `Qwen 3`, `Llama 3.3`, `Gemma 3`, and other models. | Any model supported by Ollama, such as `Qwen 2.5‑VL`. | [Ollama Models](https://ollama.ai/library) |
 
 
 > Note: If you are using TogetherAI models, please ensure have the prefix 'together-' in the model string, for example, `together-meta-llama/Llama-4-Scout-17B-16E-Instruct`. For VLLM models, use the prefix 'vllm-', for example, `vllm-meta-llama/Llama-4-Scout-17B-16E-Instruct`. For LiteLLM, use the prefix 'litellm-', for example, `litellm-gpt-4o` or `litellm-claude-3-sonnet-20240229`. For Ollama, use the prefix 'ollama-', for example, `ollama-qwen3:latest`. For Forge, use the prefix 'forge/', for example, `forge/OpenAI/gpt-4o-mini`, and set `FORGE_API_KEY` (optional `FORGE_API_BASE`). For Atlas Cloud, use the prefix `atlascloud/`, for example, `atlascloud/google/gemini-3.5-flash`, and set `ATLASCLOUD_API_KEY` (optional `ATLASCLOUD_API_BASE`). For MartLLM, use the prefix `martllm/`, for example, `martllm/deepseek/deepseek-v3.1`, and set `MARTLLM_API_KEY` (optional `MARTLLM_API_BASE`). For TrustedRouter, use the prefix `trustedrouter/`, for example, `trustedrouter/deepseek/deepseek-v4-flash`, and set `TRUSTEDROUTER_API_KEY` (optional `TRUSTEDROUTER_API_BASE`). For other custom engines, you can edit the [factory.py](https://github.com/OctoTools/OctoTools/blob/main/octotools/engine/factory.py) file and add its interface file to add support for your engine. Your pull request will be warmly welcomed!
 
-For Xindu, set `XINDU_API_KEY` and pass `xindu/<model-id>` as the engine name. To see the models available to your key, call `GET https://xindu.xyz/v1/models` with Bearer authentication. The engine uses the Responses API for `gpt-6.3-astra` and Chat Completions for other IDs.
+> For Infer, use its model ids as written, for example `infer/grok-4.7:low-cost`, and set `INFER_API_KEY` (optional `INFER_API_BASE`).
+
+> For Xindu, set `XINDU_API_KEY` and pass `xindu/<model-id>` as the engine name. To see the models available to your key, call `GET https://xindu.xyz/v1/models` with Bearer authentication. The engine uses the Responses API for `gpt-6.3-astra` and Chat Completions for other IDs.
 
 ## Installation
 
@@ -149,6 +152,8 @@ MARTLLM_API_KEY=<your-api-key-here> # If you want to use MartLLM LLMs
 MARTLLM_API_BASE=https://api.martllm.com/v1 # Optional custom MartLLM base URL
 TRUSTEDROUTER_API_KEY=<your-api-key-here> # If you want to use TrustedRouter LLMs
 TRUSTEDROUTER_API_BASE=https://api.trustedrouter.com/v1 # Optional custom TrustedRouter base URL
+INFER_API_KEY=<your-api-key-here> # If you want to use Infer LLMs
+INFER_API_BASE=https://infer.flow7.org/v1 # Optional custom Infer base URL
 XINDU_API_KEY=<your-api-key-here> # If you want to use Xindu models
 XINDU_API_BASE=https://xindu.xyz/v1 # Optional custom Xindu base URL
 ANTHROPIC_API_KEY=<your-api-key-here> # If you want to use Anthropic LLM
