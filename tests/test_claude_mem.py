@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -44,9 +46,11 @@ class _LoopbackWorkerState:
         self.save_response: dict = {"ok": True, "id": 101}
         self.health_status: int = 200
         self.search_status: int = 200
+        self.raw_handlers: dict[str, Any] = {}
 
 
 class _MockWorkerHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     state: _LoopbackWorkerState
 
     def log_message(self, format: str, *args) -> None:
@@ -83,6 +87,9 @@ class _MockWorkerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path, _ = self._record("GET")
+        if path in self.state.raw_handlers:
+            self.state.raw_handlers[path](self)
+            return
         if path == "/api/health":
             self._send_json(self.state.health_status, {"status": "ok"})
             return
@@ -577,7 +584,14 @@ class ClaudeMemToolTests(unittest.TestCase):
                 "content": [
                     {
                         "type": "text",
-                        "text": "User Prompt #1\n| ID | Time | Title |\n|---|---|---|\n| #201 | 09:55 | Fix PR #79 |\n| #203 | 10:00 | Follow-up #44 |",
+                        "text": (
+                            "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                            "> Investigate PR #79\n\n"
+                            "| ID | Time | T | Title | Tokens |\n"
+                            "|----|------|---|-------|--------|\n"
+                            "| #201 | 09:55 | 🟣 | Fix PR #79 | ~40 |\n"
+                            "| #203 | 10:00 | 🔵 | Follow-up #44 | ~35 |"
+                        ),
                     }
                 ]
             }
@@ -615,10 +629,10 @@ class ClaudeMemToolTests(unittest.TestCase):
                             "Investigate these issues:\n"
                             "- #79\n"
                             "- #88\n\n"
-                            "| ID | Title | Time |\n"
-                            "|---|---|---|\n"
-                            "| #17 | #79 | 10:00 |\n"
-                            "| #23 | Change job | 10:05 |\n"
+                            "| ID | Time | T | Title | Tokens |\n"
+                            "|----|------|---|-------|--------|\n"
+                            "| #17 | 10:00 | 🟣 | #79 | ~20 |\n"
+                            "| #23 | 10:05 | 🔵 | Change job | ~25 |\n"
                             "#79"
                         ),
                     }
@@ -638,7 +652,9 @@ class ClaudeMemToolTests(unittest.TestCase):
             tl_only = tool.execute(action="timeline", project="alpha", anchor=17)
             self.assertEqual(tl_only[0]["observation_ids"], [17, 23])
 
-            # 7. @lupantech round-5: "User Prompt #1" in index/row title + PR table & heading inside multiline prompt
+            # 7. @lupantech round-5 & round-6: multiline prompts with fake | ID | Title | table,
+            #    "## Timeline of changes" heading, and missing separator MUST stay ignored until
+            #    the worker's full observation table header + separator resumes.
             state.requests.clear()
             state.semantic_response = {
                 "context": (
@@ -653,18 +669,18 @@ class ClaudeMemToolTests(unittest.TestCase):
                     {
                         "type": "text",
                         "text": (
-                            "### User Prompt #1\n"
-                            "Please check this PR table:\n"
-                            "| PR | Status |\n"
+                            "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                            "> Please check this table:\n"
+                            "| ID | Title |\n"
                             "|---|---|\n"
-                            "| #79 | Ready |\n\n"
-                            "## Related PRs\n"
-                            "- #79\n"
-                            "- #88\n\n"
-                            "| ID | Title | Time |\n"
-                            "|---|---|---|\n"
-                            "| #17 | Fix parsing of User Prompt #1 | 10:00 |\n"
-                            "| #23 | Change job | 10:05 |\n"
+                            "| #79 | Fix parser |\n\n"
+                            "| ID | Time | T | Title | Tokens |\n"
+                            "| #88 | 09:51 | 🟣 | Missing separator row should stay ignored | ~10 |\n\n"
+                            "**octotools/tools/claude_mem/tool.py**\n"
+                            "| ID | Time | T | Title | Tokens |\n"
+                            "|----|------|---|-------|--------|\n"
+                            "| #17 | 10:00 | 🟣 | Fix parsing of User Prompt #1 | ~42 |\n"
+                            "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
                         ),
                     }
                 ]
@@ -683,24 +699,109 @@ class ClaudeMemToolTests(unittest.TestCase):
             tl_lup_table = tool.execute(action="timeline", project="alpha", anchor=17)
             self.assertEqual(tl_lup_table[0]["observation_ids"], [17, 23])
 
+            # Multiline prompt containing "## Timeline of changes" + "- #79 Fix parser"
             state.timeline_response = {
                 "content": [
                     {
                         "type": "text",
                         "text": (
-                            "### User Prompt #1\n"
-                            "| #79 | Ready |\n"
-                            "## Notes\n"
-                            "- #79\n"
+                            "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                            "> Review these notes:\n"
+                            "## Timeline of changes\n"
+                            "- #79 Fix parser\n"
                             "### Observations\n"
-                            "- #17 Fix parsing of User Prompt #1\n"
-                            "- #23 Change job\n"
+                            "- #88 Still inside prompt\n\n"
+                            "**octotools/tools/claude_mem/tool.py**\n"
+                            "| ID | Time | T | Title | Read |\n"
+                            "|----|------|---|-------|------|\n"
+                            "| #17 | 10:00 | 🟣 | Fix parsing of User Prompt #1 | ~42 |\n"
+                            "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
                         ),
                     }
                 ]
             }
-            tl_lup_obs_section = tool.execute(action="timeline", project="alpha", anchor=17)
-            self.assertEqual(tl_lup_obs_section[0]["observation_ids"], [17, 23])
+            tl_lup_heading = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_lup_heading[0]["observation_ids"], [17, 23])
+
+    def test_gzip_content_length_and_zip_bomb_cap(self):
+        with start_loopback_worker() as (base_url, state):
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
+
+            # 1. Valid gzip response where Content-Length (encoded wire bytes) < decoded length
+            payload = {
+                "observations": [
+                    {"id": 17, "project": "alpha", "title": "Auth decision " + ("x" * 80)},
+                    {"id": 23, "project": "alpha", "title": "Token rotation " + ("y" * 80)},
+                ],
+                "sessions": [],
+                "prompts": [],
+            }
+            raw_json = json.dumps(payload).encode("utf-8")
+            gz_bytes = gzip.compress(raw_json)
+            self.assertLess(len(gz_bytes), len(raw_json))
+
+            def _send_gzip_with_cl(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Content-Length", str(len(gz_bytes)))
+                handler.end_headers()
+                handler.wfile.write(gz_bytes)
+
+            state.raw_handlers["/api/search"] = _send_gzip_with_cl
+            res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertNotIn("error", res[0])
+            self.assertEqual([o["id"] for o in res[0]["observations"]], [17, 23])
+
+            # 2. Valid gzip chunked response (no Content-Length)
+            def _send_gzip_chunked(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.end_headers()
+                mid = len(gz_bytes) // 2
+                for part in (gz_bytes[:mid], gz_bytes[mid:]):
+                    handler.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                handler.wfile.write(b"0\r\n\r\n")
+
+            state.raw_handlers["/api/search"] = _send_gzip_chunked
+            chunked_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertNotIn("error", chunked_res[0])
+            self.assertEqual([o["id"] for o in chunked_res[0]["observations"]], [17, 23])
+
+            # 3. Truncated gzip response (wire bytes < Content-Length) fails closed as offline/truncated
+            def _send_truncated_gzip(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Content-Length", str(len(gz_bytes)))
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                handler.wfile.write(gz_bytes[:-10])
+                handler.close_connection = True
+
+            state.raw_handlers["/api/search"] = _send_truncated_gzip
+            trunc_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertTrue(trunc_res[0].get("offline"))
+            self.assertIn("error", trunc_res[0])
+
+            # 4. Gzip zip-bomb: tiny wire size (< 1 MiB) that decompresses to > 1 MiB fails closed
+            bomb_raw = b'{"observations":[{"id":1,"project":"alpha","text":"' + (b"A" * (1_048_576 + 4096)) + b'"}]}'
+            bomb_gz = gzip.compress(bomb_raw)
+            self.assertLess(len(bomb_gz), 50_000)
+
+            def _send_gzip_bomb(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Content-Length", str(len(bomb_gz)))
+                handler.end_headers()
+                handler.wfile.write(bomb_gz)
+
+            state.raw_handlers["/api/search"] = _send_gzip_bomb
+            bomb_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertIn("1 MiB", bomb_res[0]["error"])
 
     def test_r2_transport_health_and_id_hardening(self):
         with start_loopback_worker() as (base_url, state):
@@ -781,7 +882,10 @@ class ClaudeMemToolTests(unittest.TestCase):
                 self.assertIn("truncated", cl_mismatch[0]["error"])
 
         # Verify health rejects {} and JSON parser rejects NaN and >4300-digit ints
-        from octotools.tools.claude_mem.tool import _bounded_parse_int, _reject_non_finite_constant
+        from octotools.tools.claude_mem.tool import (
+            _bounded_parse_int,
+            _reject_non_finite_constant,
+        )
         with self.assertRaises(ValueError):
             json.loads('{"count": NaN}', parse_constant=_reject_non_finite_constant)
         with self.assertRaises(ValueError):

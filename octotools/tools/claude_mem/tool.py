@@ -2,11 +2,13 @@ import ipaddress
 import json
 import os
 import re
+import zlib
 from typing import Any
 from urllib.parse import urlsplit
 
 import requests
 from dotenv import load_dotenv
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from octotools.tools.base import BaseTool
 
@@ -49,14 +51,6 @@ _USER_PROMPT_HEADING_RE = re.compile(
     r"^\s*(?:(?:#{1,6}\s+|💬\s*|\*\*\s*){0,3})User\s+Prompt\s*#\d+\b",
     re.IGNORECASE,
 )
-_WORKER_OBS_SECTION_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+(?:(?:💬|📋|🔍|🧠|⏱️?)\s*)?"
-    r"(?:Observations?|Timeline|Relevant\s+(?:Observations?|Past\s+Work|Context|Memories)|"
-    r"Context\s+Timeline|Memory\s+Timeline)\b"
-    r"|(?:#{1,6}\s+|\*\*\s*)?Observation\s+#\d+\b)",
-    re.IGNORECASE,
-)
-_TIMELINE_BOUNDARY_RE = _WORKER_OBS_SECTION_RE
 _SEMANTIC_INDEX_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b")
 _TIMELINE_LINE_ID_RE = re.compile(
     r"^\s*(?:(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b"
@@ -67,6 +61,13 @@ _TABLE_CELL_ID_RE = re.compile(r"^(?:\*\*|\[)?#(\d{1,20})(?:\*\*|\])?$")
 _TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
 _WORKER_TABLE_META_COLS = frozenset(
     {"title", "time", "date", "type", "summary", "read", "work", "t", "tokens", "created", "observation"}
+)
+_WORKER_OBS_TABLE_HEADERS = frozenset(
+    {
+        ("id", "time", "t", "title", "tokens"),
+        ("id", "time", "t", "title", "read"),
+        ("id", "time", "t", "title", "read", "work"),
+    }
 )
 
 
@@ -82,6 +83,23 @@ def _is_worker_timeline_table_header(stripped_line: str) -> int | None:
     if header_idx is not None and any(c.lower() in _WORKER_TABLE_META_COLS for c in cells):
         return header_idx
     return None
+
+
+def _is_full_worker_obs_table_header(stripped_line: str) -> tuple[int, int] | None:
+    """Return (id_col_idx, col_count) only for claude-mem's full observation table header."""
+    if not stripped_line.startswith("|") or _TABLE_SEP_RE.match(stripped_line):
+        return None
+    cells = [c.strip().lower() for c in stripped_line.strip("|").split("|")]
+    if tuple(cells) in _WORKER_OBS_TABLE_HEADERS:
+        return 0, len(cells)
+    return None
+
+
+def _is_matching_table_separator(stripped_line: str, expected_cols: int) -> bool:
+    if not _TABLE_SEP_RE.match(stripped_line):
+        return False
+    cells = [c.strip() for c in stripped_line.strip("|").split("|")]
+    return len(cells) == expected_cols
 
 
 def _bounded_obs_id(raw: str | int | None) -> int | None:
@@ -308,28 +326,35 @@ def _parse_timeline_ids(text: str) -> list[int]:
     seen: set[int] = set()
     ids: list[int] = []
     in_user_prompt = False
+    pending_obs_header: tuple[int, int] | None = None
     table_id_col: int | None = None
 
     for line in (text or "").splitlines():
         stripped = line.strip()
+        if _USER_PROMPT_HEADING_RE.match(line):
+            in_user_prompt = True
+            pending_obs_header = None
+            table_id_col = None
+            continue
+        if in_user_prompt:
+            if pending_obs_header is not None:
+                id_col, expected_cols = pending_obs_header
+                if _is_matching_table_separator(stripped, expected_cols):
+                    in_user_prompt = False
+                    table_id_col = id_col
+                    pending_obs_header = None
+                    continue
+                pending_obs_header = None
+            full_header = _is_full_worker_obs_table_header(stripped)
+            if full_header is not None:
+                pending_obs_header = full_header
+            continue
+
         if not stripped:
             table_id_col = None
             continue
-        if _USER_PROMPT_HEADING_RE.match(line):
-            in_user_prompt = True
-            table_id_col = None
-            continue
-        header_idx = _is_worker_timeline_table_header(stripped)
-        if in_user_prompt:
-            if header_idx is not None:
-                in_user_prompt = False
-                table_id_col = header_idx
-                continue
-            if _WORKER_OBS_SECTION_RE.match(line):
-                in_user_prompt = False
-            else:
-                continue
 
+        header_idx = _is_worker_timeline_table_header(stripped)
         if stripped.startswith("|"):
             if _TABLE_SEP_RE.match(stripped):
                 continue
@@ -370,7 +395,7 @@ def _parse_timeline_ids(text: str) -> list[int]:
 
 
 def _bounded_parse_int(raw: str) -> int:
-    digits = raw[1:] if raw.startswith("-") else raw
+    digits = raw.removeprefix("-")
     if len(digits) > _MAX_JSON_INT_DIGITS:
         raise ValueError("JSON integer exceeded maximum digit limit")
     return int(raw)
@@ -418,6 +443,98 @@ def _parse_content_length_headers(response: requests.Response) -> tuple[int | No
     if expected > _MAX_RESPONSE_BYTES:
         return None, "Claude-Mem response exceeded 1 MiB."
     return expected, None
+
+
+def _parse_content_encoding(response: requests.Response) -> tuple[str | None, str | None]:
+    raw_enc = response.headers.get("Content-Encoding")
+    if not raw_enc:
+        return None, None
+    encodings = [
+        part.strip().lower()
+        for part in str(raw_enc).split(",")
+        if part.strip() and part.strip().lower() != "identity"
+    ]
+    if not encodings:
+        return None, None
+    if len(encodings) > 1:
+        return None, "Claude-Mem worker returned unsupported Content-Encoding."
+    enc = encodings[0]
+    if enc in {"gzip", "x-gzip"}:
+        return "gzip", None
+    if enc == "deflate":
+        return "deflate", None
+    return None, "Claude-Mem worker returned unsupported Content-Encoding."
+
+
+def _read_bounded_response_body(
+    response: requests.Response,
+    *,
+    expected_length: int | None,
+    encoding: str | None,
+) -> tuple[bytes | None, dict[str, Any] | None]:
+    """Read wire bytes, verify Content-Length on encoded bytes, and cap decoded bytes at 1 MiB."""
+    raw_stream = getattr(response, "raw", None)
+    if raw_stream is not None and hasattr(raw_stream, "stream"):
+        chunks = raw_stream.stream(16384, decode_content=False)
+    else:
+        chunks = response.iter_content(chunk_size=16384)
+
+    wire_bytes = 0
+    decoded = bytearray()
+    decompressor: Any | None = None
+    if encoding == "gzip":
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+
+    try:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            wire_bytes += len(chunk)
+            if wire_bytes > _MAX_RESPONSE_BYTES:
+                return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+
+            if encoding is None:
+                decoded.extend(chunk)
+                if len(decoded) > _MAX_RESPONSE_BYTES:
+                    return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+                continue
+
+            remaining = _MAX_RESPONSE_BYTES + 1 - len(decoded)
+            if encoding == "deflate" and decompressor is None:
+                try:
+                    decompressor = zlib.decompressobj()
+                    out = decompressor.decompress(chunk, remaining)
+                except zlib.error:
+                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = decompressor.decompress(chunk, remaining)
+            else:
+                assert decompressor is not None
+                out = decompressor.decompress(chunk, remaining)
+
+            decoded.extend(out)
+            if len(decoded) > _MAX_RESPONSE_BYTES or decompressor.unconsumed_tail:
+                return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+    except zlib.error:
+        if expected_length is not None and wire_bytes != expected_length:
+            return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
+        return None, {"error": "Claude-Mem worker returned invalid compressed response."}
+
+    if expected_length is not None and wire_bytes != expected_length:
+        return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
+
+    if encoding is not None and decompressor is not None:
+        try:
+            remaining = _MAX_RESPONSE_BYTES + 1 - len(decoded)
+            tail = decompressor.flush(remaining)
+        except zlib.error:
+            return None, {"error": "Claude-Mem worker returned invalid compressed response."}
+        decoded.extend(tail)
+        if len(decoded) > _MAX_RESPONSE_BYTES:
+            return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+        if encoding == "gzip" and not decompressor.eof:
+            return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
+
+    return bytes(decoded), None
 
 
 def _is_payload_refusal(data: Any) -> bool:
@@ -576,13 +693,16 @@ class Claude_Mem_Tool(BaseTool):
                 expected_length, cl_err = _parse_content_length_headers(response)
                 if cl_err is not None:
                     return None, {"error": cl_err}
-                raw = bytearray()
-                for chunk in response.iter_content(chunk_size=16384):
-                    raw.extend(chunk)
-                    if len(raw) > _MAX_RESPONSE_BYTES:
-                        return None, {"error": "Claude-Mem response exceeded 1 MiB."}
-                if expected_length is not None and len(raw) != expected_length:
-                    return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
+                encoding, enc_err = _parse_content_encoding(response)
+                if enc_err is not None:
+                    return None, {"error": enc_err}
+                raw, read_err = _read_bounded_response_body(
+                    response,
+                    expected_length=expected_length,
+                    encoding=encoding,
+                )
+                if read_err is not None or raw is None:
+                    return None, read_err
                 parsed = json.loads(
                     raw.decode("utf-8"),
                     parse_constant=_reject_non_finite_constant,
@@ -590,7 +710,7 @@ class Claude_Mem_Tool(BaseTool):
                 )
                 _check_json_depth(parsed)
                 return parsed, None
-        except requests.RequestException:
+        except (requests.RequestException, Urllib3HTTPError):
             return None, {"offline": True, "error": "Claude-Mem worker is unreachable."}
         except (ValueError, UnicodeDecodeError, RecursionError):
             return None, {"error": "Claude-Mem worker returned invalid JSON."}
