@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 import sys
@@ -7,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx
+import openai
 from pydantic import BaseModel
 
 from octotools.engine.factory import create_llm_engine
@@ -46,8 +49,10 @@ def classify(body):
 class FakeHopscotchServer:
     """httpx transport standing in for api.hopscotchlabs.ai (no network)."""
 
-    def __init__(self):
+    def __init__(self, reply=None):
         self.requests = []
+        # reply(kind) -> (finish_reason, message dict); None keeps the normal replies.
+        self.reply = reply
 
     @property
     def bodies(self):
@@ -58,10 +63,12 @@ class FakeHopscotchServer:
         body = json.loads(request.content)
         kind = classify(body)
         content = "Paris" if kind == "final" else REPLIES[kind]
+        finish_reason, message = "stop", {"role": "assistant", "content": content}
+        if self.reply is not None:
+            finish_reason, message = self.reply(kind) or (finish_reason, message)
         return httpx.Response(200, json={
             "id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": content}}],
+            "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         })
 
@@ -113,24 +120,111 @@ class HopscotchEngineTests(unittest.TestCase):
         engine.generate("hi")
         self.assertEqual(str(server.requests[0].url), "https://example.test/v1/chat/completions")
 
-    def test_multimodal_content_is_sent_as_image_parts(self):
-        server = FakeHopscotchServer()
+    def multimodal_engine(self, server):
         with patch.dict(os.environ, {"HOPSCOTCH_API_KEY": "k"}):
-            engine = ChatHopscotch(
+            return ChatHopscotch(
                 model_string="hopscotch/google-aistudio/gemini-4-neon",
                 is_multimodal=True,
                 http_client=server.client(),
             )
-        engine.generate(["describe", b"\x89PNG"])
-        parts = server.bodies[0]["messages"][1]["content"]
-        self.assertEqual(parts[0], {"type": "text", "text": "describe"})
-        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    def test_images_keep_their_real_media_type(self):
+        images = {
+            "image/png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 8,
+            "image/jpeg": b"\xff\xd8\xff\xe0" + b"\x00" * 8,
+            "image/webp": b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"\x00" * 4,
+            "image/gif": b"GIF89a" + b"\x00" * 8,
+        }
+        for mime, data in images.items():
+            with self.subTest(mime=mime):
+                server = FakeHopscotchServer()
+                self.multimodal_engine(server).generate(["describe", data])
+                parts = server.bodies[0]["messages"][1]["content"]
+                self.assertEqual(parts[0], {"type": "text", "text": "describe"})
+                expected = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+                self.assertEqual(parts[1]["image_url"]["url"], expected)
+
+    def test_unrecognised_image_is_converted_to_jpeg(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        buffer = io.BytesIO()
+        Image.new("RGB", (2, 2), "red").save(buffer, format="BMP")
+        server = FakeHopscotchServer()
+        self.multimodal_engine(server).generate(["describe", buffer.getvalue()])
+        url = server.bodies[0]["messages"][1]["content"][1]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+        self.assertTrue(base64.b64decode(url.split(",", 1)[1]).startswith(b"\xff\xd8\xff"))
+
+
+def reply_with(finish_reason, **message):
+    return lambda kind: (finish_reason, {"role": "assistant", **message})
+
+
+class HopscotchReplyCheckTests(unittest.TestCase):
+    def engine(self, server, use_cache=False, cache_dir=None):
+        env = {"HOPSCOTCH_API_KEY": "test-key"}
+        with patch.dict(os.environ, env), patch(
+            "octotools.engine.hopscotch.platformdirs.user_cache_dir", return_value=cache_dir
+        ):
+            return ChatHopscotch(
+                model_string="hopscotch/z-ai/glm-5.3",
+                use_cache=use_cache,
+                http_client=server.client(),
+            )
+
+    def test_refusal_with_null_content_returns_refusal_text(self):
+        server = FakeHopscotchServer(reply_with("stop", content=None, refusal="I can't help with that."))
+        self.assertEqual(self.engine(server).generate("hi"), "I can't help with that.")
+        self.assertEqual(len(server.requests), 1)
+
+    def test_null_content_without_refusal_returns_empty_string(self):
+        server = FakeHopscotchServer(reply_with("stop", content=None))
+        self.assertEqual(self.engine(server).generate("hi"), "")
+
+    def test_length_and_content_filter_raise(self):
+        for finish_reason, error in (
+            ("length", openai.LengthFinishReasonError),
+            ("content_filter", openai.ContentFilterFinishReasonError),
+        ):
+            with self.subTest(finish_reason=finish_reason):
+                server = FakeHopscotchServer(reply_with(finish_reason, content="The capital of"))
+                with self.assertRaises(error):
+                    self.engine(server).generate("hi")
+                self.assertEqual(len(server.requests), 1)
+
+    def test_only_complete_nonempty_replies_are_cached(self):
+        unusable = (
+            reply_with("length", content="The capital of"),
+            reply_with("content_filter", content="The capital of"),
+            reply_with("stop", content=""),
+            reply_with("stop", content="   "),
+            reply_with("stop", content=None, refusal="No."),
+        )
+        for reply in unusable:
+            with self.subTest(reply=reply("final")), tempfile.TemporaryDirectory() as cache_dir:
+                first = FakeHopscotchServer(reply)
+                try:
+                    self.engine(first, use_cache=True, cache_dir=cache_dir).generate("hi")
+                except (openai.LengthFinishReasonError, openai.ContentFilterFinishReasonError):
+                    pass
+                second = FakeHopscotchServer()
+                engine = self.engine(second, use_cache=True, cache_dir=cache_dir)
+                self.assertEqual(engine.generate("hi"), "Paris")
+                self.assertEqual(len(second.requests), 1)
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            first = FakeHopscotchServer()
+            self.assertEqual(self.engine(first, use_cache=True, cache_dir=cache_dir).generate("hi"), "Paris")
+            second = FakeHopscotchServer()
+            engine = self.engine(second, use_cache=True, cache_dir=cache_dir)
+            self.assertEqual(engine.generate("hi"), "Paris")
+            self.assertEqual(second.requests, [])
 
 
 class HopscotchSolverTests(unittest.TestCase):
-    def test_solver_plans_and_runs_tool_with_text_replies(self):
-        server = FakeHopscotchServer()
-
+    def solve(self, server):
         def make_engine(model_string, **kwargs):
             return ChatHopscotch(
                 model_string=model_string, http_client=server.client(),
@@ -156,13 +250,38 @@ class HopscotchSolverTests(unittest.TestCase):
                 llm_engine_name="hopscotch/z-ai/glm-5.3", enabled_tools=[TOOL],
                 root_cache_dir=cache_dir, max_steps=2, verbose=False,
             )
-            result = solver.solve("What is the capital of France?")
+            return solver.solve("What is the capital of France?"), post
+
+    def test_solver_plans_and_runs_tool_with_text_replies(self):
+        server = FakeHopscotchServer()
+        result, post = self.solve(server)
         post.assert_called_once()
         self.assertEqual(result["memory"]["Action Step 1"]["command"], COMMAND)
         self.assertEqual(result["memory"]["Action Step 1"]["tool_name"], TOOL)
         self.assertEqual(result["final_output"], "Paris")
         self.assertTrue(all("response_format" not in body for body in server.bodies))
         self.assertTrue(all(body["model"] == "z-ai/glm-5.3" for body in server.bodies))
+
+    def test_solver_completes_when_a_step_is_refused(self):
+        for refused in ("ToolCommand", "MemoryVerification"):
+            with self.subTest(refused=refused):
+                def reply(kind):
+                    if kind == refused:
+                        return "stop", {"role": "assistant", "content": None,
+                                        "refusal": "I can't help with that."}
+                    return None
+
+                result, _ = self.solve(FakeHopscotchServer(reply))
+                self.assertEqual(result["final_output"], "Paris")
+
+    def test_solver_does_not_answer_with_a_truncated_reply(self):
+        def reply(kind):
+            if kind == "final":
+                return "length", {"role": "assistant", "content": "The capital of"}
+            return None
+
+        with self.assertRaises(openai.LengthFinishReasonError):
+            self.solve(FakeHopscotchServer(reply))
 
 
 if __name__ == "__main__":

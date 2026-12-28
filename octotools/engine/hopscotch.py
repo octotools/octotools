@@ -3,6 +3,7 @@ import json
 import os
 from typing import List, Union
 
+import openai
 import platformdirs
 from openai import OpenAI
 
@@ -61,11 +62,19 @@ class ChatHopscotch(EngineLM, CachedEngine):
         response_format=None,
         **kwargs,
     ):
-        """Plain chat completion.
+        """Plain chat completion, with the reply checked before it is returned or cached.
 
         ``response_format`` is not forwarded: the planner and executor parse
         the text reply when they get a string back, and structured output
         support differs between the models Hopscotch routes to.
+
+        A reply cut at ``max_tokens`` (``finish_reason="length"``) or stopped by
+        the content filter raises the SDK's ``LengthFinishReasonError`` or
+        ``ContentFilterFinishReasonError``, so partial text never becomes an
+        answer. A refusal returns its refusal text and a null or blank content
+        returns "", so callers always get a string. Only a completed, nonempty
+        reply is cached, and a cached entry that is not usable is ignored. Each
+        call sends at most one generation request.
         """
         if isinstance(content, list):
             if not self.is_multimodal:
@@ -93,10 +102,10 @@ class ChatHopscotch(EngineLM, CachedEngine):
         )
         if self.use_cache:
             cached = self._check_cache(cache_key)
-            if cached is not None:
+            if self._usable_text(cached):
                 return cached
 
-        response = self.client.chat.completions.create(
+        completion = self.client.chat.completions.create(
             model=self.model_string,
             messages=[
                 {"role": "system", "content": sys_prompt},
@@ -107,22 +116,73 @@ class ChatHopscotch(EngineLM, CachedEngine):
             top_p=top_p,
             **kwargs,
         )
-        result = response.choices[0].message.content
+        if not completion.choices:
+            raise ValueError(f"Hopscotch returned no choices for {self.model_string}.")
+        choice = completion.choices[0]
+        if choice.finish_reason == "length":
+            raise openai.LengthFinishReasonError(completion=completion)
+        if choice.finish_reason == "content_filter":
+            raise openai.ContentFilterFinishReasonError()
 
-        if self.use_cache and result is not None:
+        message = choice.message
+        refusal = getattr(message, "refusal", None)
+        if refusal:
+            return refusal  # returned so callers get text, never cached
+        result = message.content or ""
+        if self.use_cache and self._usable_text(result):
             self._save_cache(cache_key, result)
         return result
 
     @staticmethod
+    def _usable_text(text) -> bool:
+        """False for None, a non-string or whitespace-only text."""
+        return isinstance(text, str) and bool(text.strip())
+
+    @staticmethod
+    def _sniff_image_mime(data: bytes):
+        """The media type from the magic bytes, or None when unrecognised."""
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        return None
+
+    @staticmethod
+    def _as_jpeg(data: bytes):
+        """Convert an unrecognised image to JPEG with Pillow when it is importable."""
+        try:
+            import io
+
+            from PIL import Image
+        except ImportError:
+            return "image/jpeg", data
+        with Image.open(io.BytesIO(data)) as image:
+            buffer = io.BytesIO()
+            image.convert("RGB").save(buffer, format="JPEG")
+        return "image/jpeg", buffer.getvalue()
+
+    @staticmethod
     def _format_content(content: List[Union[str, bytes]]) -> List[dict]:
+        """Text parts as text, images labelled with their real media type.
+
+        PNG, JPEG, WebP and GIF bytes keep their bytes and get their own type.
+        Anything else is converted to JPEG when Pillow is available.
+        """
         formatted_content = []
         for item in content:
             if isinstance(item, bytes):
+                mime = ChatHopscotch._sniff_image_mime(item)
+                if mime is None:
+                    mime, item = ChatHopscotch._as_jpeg(item)
                 encoded = base64.b64encode(item).decode("utf-8")
                 formatted_content.append(
                     {
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                        "image_url": {"url": f"data:{mime};base64,{encoded}"},
                     }
                 )
             elif isinstance(item, str):
