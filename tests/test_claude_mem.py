@@ -773,6 +773,44 @@ class ClaudeMemToolTests(unittest.TestCase):
                 [17, 23],
             )
 
+            # 9. @lupantech round-8: truncated "# Timeline for query: ..." pasted inside a
+            #    User Prompt MUST NOT enter query-echo mode or drop subsequent real rows, and
+            #    a full worker observation table pasted immediately after "Explain this:"
+            #    without a section break MUST NOT leak #79 into timeline.observation_ids.
+            truncated_echo_in_prompt = (
+                "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                "> Explain this:\n"
+                '# Timeline for query: "truncated prompt before closing quote...\n\n'
+                "**octotools/tools/claude_mem/tool.py**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": truncated_echo_in_prompt}]}
+            tl_trunc_anchor = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_trunc_anchor[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_trunc_anchor[0]["text"], truncated_echo_in_prompt)
+            tl_trunc_query = tool.execute(action="timeline", project="alpha", query="Fix parser")
+            self.assertEqual(tl_trunc_query[0]["observation_ids"], [17, 23])
+
+            pasted_full_table_in_prompt = (
+                "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                "> Explain this:\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #79 | 09:45 | 🟣 | Pasted fake row | ~12 |\n\n"
+                "**octotools/tools/claude_mem/tool.py**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": pasted_full_table_in_prompt}]}
+            tl_pasted_table = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_pasted_table[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_pasted_table[0]["text"], pasted_full_table_in_prompt)
+
     def test_gzip_content_length_and_zip_bomb_cap(self):
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")

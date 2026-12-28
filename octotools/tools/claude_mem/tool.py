@@ -328,26 +328,41 @@ def _parse_semantic_index_ids(text: str) -> list[int]:
 
 
 def _mask_timeline_query_echo(text: str, query: str | None) -> str:
-    """Replace an exact echoed timeline query string with empty quotes for ID parsing only."""
+    """Replace an exact echoed timeline query string in the response preamble only."""
     if not text or not isinstance(query, str) or not query:
         return text
-    masked = text
-    for prefix in (
-        "Timeline for query: ",
-        "No observations found matching ",
-        "Found observation matching ",
-    ):
-        needle = f'{prefix}"{query}"'
-        if needle in masked:
-            masked = masked.replace(needle, f'{prefix}""')
-    return masked
+    stripped_lead = text.lstrip()
+    lead_ws = text[: len(text) - len(stripped_lead)]
+    for heading_prefix in ("", "# ", "## ", "### "):
+        for prefix in (
+            "Timeline for query: ",
+            "No observations found matching ",
+            "Found observation matching ",
+        ):
+            needle = f'{heading_prefix}{prefix}"{query}"'
+            if stripped_lead.startswith(needle):
+                return f'{lead_ws}{heading_prefix}{prefix}""{stripped_lead[len(needle):]}'
+    return text
+
+
+def _is_prompt_section_break_heading(stripped: str) -> bool:
+    """Return True for worker section headings that can sit between a blank line and an observation table."""
+    if stripped.startswith("### "):
+        return True
+    if stripped.startswith("**") and stripped.endswith("**") and len(stripped) > 4:
+        return True
+    if stripped.startswith("**🎯 #S"):
+        return True
+    return False
 
 
 def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
     """Extract observation IDs strictly from timeline observation row ID columns."""
     seen: set[int] = set()
     ids: list[int] = []
+    in_preamble = True
     in_user_prompt = False
+    saw_prompt_break = False
     in_query_echo = False
     query_echo_quotes = 0
     pending_obs_header: tuple[int, int] | None = None
@@ -361,6 +376,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
                 id_col, expected_cols = pending_obs_header
                 if _is_matching_table_separator(stripped, expected_cols):
                     in_query_echo = False
+                    in_preamble = False
                     table_id_col = id_col
                     pending_obs_header = None
                     continue
@@ -380,44 +396,56 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
                 in_query_echo = False
             continue
 
-        echo_match = _QUERY_ECHO_OPEN_RE.match(line)
-        if echo_match is not None:
-            rest = echo_match.group(1)
-            rest_lstrip = rest.lstrip()
-            rest_rstrip = rest.rstrip()
-            if rest_lstrip.startswith('"'):
-                quote_count = rest_rstrip.count('"')
-                if (
-                    _QUERY_ECHO_NO_MATCH_END_RE.search(rest_rstrip)
-                    or _QUERY_ECHO_NO_CTX_END_RE.search(rest_rstrip)
-                    or (rest_rstrip.endswith('"') and quote_count >= 2 and quote_count % 2 == 0)
-                ):
-                    continue
-                in_query_echo = True
-                query_echo_quotes = quote_count
-                pending_obs_header = None
-                table_id_col = None
-                continue
-            continue
-
         if _USER_PROMPT_HEADING_RE.match(line):
+            in_preamble = False
             in_user_prompt = True
+            saw_prompt_break = False
             pending_obs_header = None
             table_id_col = None
             continue
         if in_user_prompt:
-            if pending_obs_header is not None:
-                id_col, expected_cols = pending_obs_header
-                if _is_matching_table_separator(stripped, expected_cols):
-                    in_user_prompt = False
-                    table_id_col = id_col
-                    pending_obs_header = None
-                    continue
+            if not stripped:
+                saw_prompt_break = True
                 pending_obs_header = None
-            full_header = _is_full_worker_obs_table_header(stripped)
-            if full_header is not None:
-                pending_obs_header = full_header
+                continue
+            if saw_prompt_break:
+                if pending_obs_header is not None:
+                    id_col, expected_cols = pending_obs_header
+                    if _is_matching_table_separator(stripped, expected_cols):
+                        in_user_prompt = False
+                        saw_prompt_break = False
+                        table_id_col = id_col
+                        pending_obs_header = None
+                        continue
+                    pending_obs_header = None
+                full_header = _is_full_worker_obs_table_header(stripped)
+                if full_header is not None:
+                    pending_obs_header = full_header
+                    continue
+                if not _is_prompt_section_break_heading(stripped):
+                    saw_prompt_break = False
             continue
+
+        if in_preamble:
+            echo_match = _QUERY_ECHO_OPEN_RE.match(line)
+            if echo_match is not None:
+                rest = echo_match.group(1)
+                rest_lstrip = rest.lstrip()
+                rest_rstrip = rest.rstrip()
+                if rest_lstrip.startswith('"'):
+                    quote_count = rest_rstrip.count('"')
+                    if (
+                        _QUERY_ECHO_NO_MATCH_END_RE.search(rest_rstrip)
+                        or _QUERY_ECHO_NO_CTX_END_RE.search(rest_rstrip)
+                        or (rest_rstrip.endswith('"') and quote_count >= 2 and quote_count % 2 == 0)
+                    ):
+                        continue
+                    in_query_echo = True
+                    query_echo_quotes = quote_count
+                    pending_obs_header = None
+                    table_id_col = None
+                    continue
+                continue
 
         if not stripped:
             table_id_col = None
@@ -425,6 +453,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
 
         header_idx = _is_worker_timeline_table_header(stripped)
         if stripped.startswith("|"):
+            in_preamble = False
             if _TABLE_SEP_RE.match(stripped):
                 continue
             cells = [c.strip() for c in stripped.strip("|").split("|")]
@@ -453,8 +482,12 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
             continue
 
         table_id_col = None
+        if _is_prompt_section_break_heading(stripped):
+            in_preamble = False
+            continue
         line_match = _TIMELINE_LINE_ID_RE.match(line)
         if line_match is not None:
+            in_preamble = False
             raw_id = line_match.group(1) or line_match.group(2) or line_match.group(3)
             obs_id = _bounded_obs_id(raw_id)
             if obs_id is not None and obs_id not in seen:
