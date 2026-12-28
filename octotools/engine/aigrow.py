@@ -5,8 +5,12 @@ from typing import List, Union
 
 import platformdirs
 from openai import OpenAI
+from pydantic import BaseModel
+
+from octotools.models import formatters
 
 from .base import CachedEngine, EngineLM
+from .martllm import ChatMartLLM
 
 
 AIGROW_BASE_URL = "https://aigrow.gg/v1"
@@ -50,6 +54,12 @@ class ChatAigrow(EngineLM, CachedEngine):
         self.client = OpenAI(
             api_key=api_key, base_url=AIGROW_BASE_URL, max_retries=0, **kwargs
         )
+        # As in ChatMartLLM: OPENAI_ORG_ID and OPENAI_PROJECT_ID belong to an
+        # OpenAI account, so they are sent only when passed explicitly.
+        if kwargs.get("organization") is None:
+            self.client.organization = None
+        if kwargs.get("project") is None:
+            self.client.project = None
 
     def generate(
         self,
@@ -61,13 +71,16 @@ class ChatAigrow(EngineLM, CachedEngine):
         response_format=None,
         **kwargs,
     ):
-        """Plain chat completion that returns the text of a complete reply.
+        """Plain chat completion that returns a complete reply.
 
         ``temperature`` and ``top_p`` are sent only when the caller sets them:
         some models behind the endpoint refuse them. ``response_format`` is not
-        forwarded, because not every model supports it there; the planner and
-        the executor parse text replies.
+        forwarded, because not every model supports it there. A Pydantic format
+        is asked for in the prompt instead, and the reply is validated here and
+        returned as that model. The planner and the executor parse text, so
+        their formats return the text.
         """
+        typed = self._needs_typed_reply(response_format)
         if isinstance(content, list):
             if not self.is_multimodal:
                 raise NotImplementedError(
@@ -76,6 +89,8 @@ class ChatAigrow(EngineLM, CachedEngine):
             content = self._format_content(content)
         elif not isinstance(content, str):
             raise ValueError(f"Unsupported input type: {type(content)}")
+        if typed:
+            content = self._ask_for_json(content, response_format)
 
         params = {
             "model": self.model_string,
@@ -91,17 +106,45 @@ class ChatAigrow(EngineLM, CachedEngine):
         if top_p is not None:
             params["top_p"] = top_p
 
-        cache_key = json.dumps(params, sort_keys=True, default=str)
+        # Hashed, so no prompt, header or other parameter is written to the disk.
+        cache_key = self._hash_prompt(json.dumps(params, sort_keys=True, default=str))
         if self.use_cache:
             cached = self._check_cache(cache_key)
             if cached is not None:
-                return cached
+                return self._validated(cached, response_format) if typed else cached
 
         response = self.client.chat.completions.create(**params)
-        result = self._complete_text(response)
+        text = self._complete_text(response)
+        result = self._validated(text, response_format) if typed else text
         if self.use_cache:
-            self._save_cache(cache_key, result)
+            self._save_cache(cache_key, text)
         return result
+
+    @staticmethod
+    def _needs_typed_reply(response_format) -> bool:
+        return (
+            isinstance(response_format, type)
+            and issubclass(response_format, BaseModel)
+            and response_format.__module__ != formatters.__name__
+        )
+
+    @staticmethod
+    def _ask_for_json(content, response_format):
+        instruction = (
+            "Reply with only a JSON object that matches this JSON schema:\n"
+            + json.dumps(response_format.model_json_schema())
+        )
+        if isinstance(content, str):
+            return f"{content}\n\n{instruction}"
+        return [*content, {"type": "text", "text": instruction}]
+
+    def _validated(self, text, response_format):
+        parsed = ChatMartLLM._parse_json_text(text, response_format)
+        if parsed is None:
+            raise RuntimeError(
+                f"The reply of {self.model_string} is not a valid {response_format.__name__}."
+            )
+        return parsed
 
     def _complete_text(self, response) -> str:
         """Text of a finished reply. Anything else raises, so a partial answer
@@ -109,22 +152,29 @@ class ChatAigrow(EngineLM, CachedEngine):
         if not response.choices:
             raise RuntimeError(f"AIGROW returned no choices for {self.model_string}.")
         choice = response.choices[0]
-        if choice.message.refusal:
+        # The SDK leaves out a required field that the reply lacks.
+        message = getattr(choice, "message", None)
+        finish_reason = getattr(choice, "finish_reason", None)
+        if message is None:
             raise RuntimeError(
-                f"{self.model_string} refused the request: {choice.message.refusal}"
+                f"AIGROW returned a choice without a message for {self.model_string}."
             )
-        if choice.finish_reason == "length":
+        if message.refusal:
+            raise RuntimeError(
+                f"{self.model_string} refused the request: {message.refusal}"
+            )
+        if finish_reason == "length":
             raise RuntimeError(
                 f"The reply of {self.model_string} was cut at the token limit. Raise max_tokens."
             )
-        if choice.finish_reason != "stop":
+        if finish_reason != "stop":
             raise RuntimeError(
                 f"The reply of {self.model_string} is incomplete "
-                f"(finish_reason: {choice.finish_reason})."
+                f"(finish_reason: {finish_reason})."
             )
-        if not (choice.message.content or "").strip():
+        if not (message.content or "").strip():
             raise RuntimeError(f"{self.model_string} returned an empty reply.")
-        return choice.message.content
+        return message.content
 
     @staticmethod
     def _image_media_type(data: bytes) -> str:

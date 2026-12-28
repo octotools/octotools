@@ -15,11 +15,14 @@ from pydantic import BaseModel
 
 from octotools.engine.aigrow import ChatAigrow
 from octotools.engine.factory import create_llm_engine
+from octotools.models.formatters import NextStep
 from octotools.solver import construct_solver
 from octotools.tools.keenable_search import tool as search_tool
+from octotools.tools.relevant_patch_zoomer import tool as zoomer_tool
 
 MODEL = "aigrow/claude-haiku-5.5"
 TOOL = "Keenable_Search_Tool"
+MISSING = object()
 COMMAND = json.dumps([{"query": "capital of France", "num_results": 1}])
 
 # Prompt marker -> the plain text that the planner and the executor parse.
@@ -38,6 +41,7 @@ class FakeServer:
     """httpx transport standing in for aigrow.gg (no network).
 
     ``override`` replaces fields of the choice for prompts that contain ``marker``.
+    A field set to ``MISSING`` is left out.
     """
 
     def __init__(self, marker=None, status=200, **override):
@@ -61,6 +65,7 @@ class FakeServer:
                   "message": {"role": "assistant", "content": text}}
         if self.override and (self.marker is None or self.marker in prompt):
             choice.update(self.override)
+            choice = {name: value for name, value in choice.items() if value is not MISSING}
         return httpx.Response(200, json={
             "id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
             "choices": [choice],
@@ -80,6 +85,10 @@ class Answer(BaseModel):
     value: str
 
 
+def reply(text):
+    return {"message": {"role": "assistant", "content": text}}
+
+
 INCOMPLETE = {
     "length": ({"finish_reason": "length"}, "max_tokens"),
     "content filter": ({"finish_reason": "content_filter"}, "content_filter"),
@@ -87,6 +96,9 @@ INCOMPLETE = {
                 "I can't help."),
     "null content": ({"message": {"role": "assistant", "content": None}}, "empty"),
     "empty content": ({"message": {"role": "assistant", "content": ""}}, "empty"),
+    "null message": ({"message": None}, "without a message"),
+    "missing message": ({"message": MISSING}, "without a message"),
+    "missing finish_reason": ({"finish_reason": MISSING}, "incomplete"),
 }
 
 
@@ -122,10 +134,55 @@ class AigrowEngineTests(unittest.TestCase):
         sent = [{k: body[k] for k in ("temperature", "top_p") if k in body} for body in server.bodies]
         self.assertEqual(sent, [{}, {"temperature": 0}, {"top_p": 0.5}])
 
-    def test_response_format_is_not_forwarded(self):
+    def test_openai_account_headers_are_sent_only_when_passed(self):
         server = FakeServer()
-        self.assertEqual(server.engine().generate("hi", response_format=Answer), "Paris")
+        account = {"OPENAI_ORG_ID": "org-env", "OPENAI_PROJECT_ID": "proj-env"}
+        with patch.dict(os.environ, account):
+            server.engine().generate("hi")
+            server.engine(organization=None, project=None).generate("hi")
+            server.engine(organization="org-arg", project="proj-arg").generate("hi")
+        sent = [
+            tuple(request.headers.get(name) for name in ("OpenAI-Organization", "OpenAI-Project"))
+            for request in server.requests
+        ]
+        self.assertEqual(sent, [(None, None), (None, None), ("org-arg", "proj-arg")])
+
+    def test_planner_and_executor_formats_stay_text(self):
+        server = FakeServer()
+        self.assertEqual(server.engine().generate("hi", response_format=NextStep), "Paris")
         self.assertNotIn("response_format", server.bodies[0])
+        self.assertEqual(server.bodies[0]["messages"][1]["content"], "hi")
+
+    def test_typed_reply_is_validated_and_cached(self):
+        with tempfile.TemporaryDirectory() as root, patch(
+            "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
+        ):
+            for text in ('{"value": "v"}', '```json\n{"value": "v"}\n```'):
+                with self.subTest(text):
+                    server = FakeServer(**reply(text))
+                    engine = server.engine(use_cache=True)
+                    for _ in range(2):
+                        self.assertEqual(engine.generate(text, response_format=Answer), Answer(value="v"))
+                    self.assertEqual(len(server.requests), 1)
+                    self.assertNotIn("response_format", server.bodies[0])
+                    self.assertIn(
+                        json.dumps(Answer.model_json_schema()), server.bodies[0]["messages"][1]["content"]
+                    )
+                    engine.cache.close()
+
+    def test_typed_reply_that_does_not_match_raises_and_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as root, patch(
+            "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
+        ):
+            server = FakeServer()
+            engine = server.engine(use_cache=True)
+            for text in ("Paris", '{"other": "v"}', '{"value": 1}'):
+                with self.subTest(text):
+                    server.override = reply(text)
+                    with self.assertRaisesRegex(RuntimeError, "Answer"):
+                        engine.generate("hi", response_format=Answer)
+            self.assertEqual(len(server.requests), 3)
+            engine.cache.close()
 
     def test_incomplete_replies_raise_after_one_request_and_are_not_cached(self):
         for name, (override, message) in INCOMPLETE.items():
@@ -161,6 +218,22 @@ class AigrowEngineTests(unittest.TestCase):
             self.assertEqual(len(server.requests), len(calls))
             engine.cache.close()
 
+    def test_cache_file_holds_no_request_text(self):
+        with tempfile.TemporaryDirectory() as root, patch(
+            "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
+        ):
+            server = FakeServer()
+            engine = server.engine(use_cache=True)
+            for _ in range(2):
+                for token in ("token-one", "token-two"):
+                    engine.generate("a private question", extra_headers={"X-Token": token})
+            self.assertEqual(len(server.requests), 2)
+            engine.cache.close()
+            stored = b"".join(path.read_bytes() for path in Path(root).rglob("*") if path.is_file())
+            self.assertTrue(b"Paris" in stored)
+            for text in (b"token-one", b"token-two", b"X-Token", b"a private question"):
+                self.assertFalse(text in stored, text)
+
     def test_images_keep_their_bytes_and_media_type(self):
         server = FakeServer()
         engine = server.engine(is_multimodal=True)
@@ -180,6 +253,28 @@ class AigrowEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "image format"):
             server.engine(is_multimodal=True).generate(["describe", b"BM not supported"])
         self.assertEqual(server.requests, [])
+
+
+class AigrowPatchZoomerTests(unittest.TestCase):
+    def zoom(self, server, root):
+        image = Path(root) / "car.png"
+        Image.new("RGB", (40, 40), "red").save(image)
+        with patch.object(zoomer_tool, "create_llm_engine", side_effect=server.engine):
+            tool = zoomer_tool.Relevant_Patch_Zoomer_Tool(model_string=MODEL)
+        tool.set_custom_output_dir(root)
+        return tool.execute(image=str(image), question="What colour is the car?")
+
+    def test_json_reply_produces_the_zoomed_patches(self):
+        server = FakeServer(**reply('{"analysis": "It is red.", "patch": ["A", "E"]}'))
+        with tempfile.TemporaryDirectory() as root:
+            result = self.zoom(server, root)
+            self.assertEqual(result["analysis"], "It is red.")
+            self.assertEqual(
+                [Path(item["path"]).name for item in result["patches"]],
+                ["car_top-left_zoomed_2x.png", "car_center_zoomed_2x.png"],
+            )
+            self.assertTrue(all(Path(item["path"]).is_file() for item in result["patches"]))
+        self.assertEqual(len(server.requests), 1)
 
 
 class AigrowSolverTests(unittest.TestCase):
