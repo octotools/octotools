@@ -17,6 +17,7 @@ from tenacity import (
 from typing import List, Union
 
 from .base import EngineLM, CachedEngine
+from .responses import read_response_text, responses_input
 
 import openai
 
@@ -220,20 +221,22 @@ class ChatOpenAI(EngineLM, CachedEngine):
             else:
                 response = response.choices[0].message.content
 
-        # Reasoning models: Pro models using v1/completions
         elif self.is_pro_reasoning_model:
-            response = self.client.responses.create(
-                model=self.model_string,
-                input=prompt,
-                reasoning={
-                    "effort": "medium"
-                },
-            )
-            response = response.output[1].content[0].text
+            response, usable = self._generate_response(prompt)
+            if not usable:
+                return response
 
         if self.use_cache:
             self._save_cache(cache_key, response)
         return response
+
+    def _generate_response(self, content):
+        result = self.client.responses.create(
+            model=self.model_string,
+            input=content,
+            reasoning={"effort": "medium"},
+        )
+        return read_response_text(result)
 
     def __call__(self, prompt, **kwargs):
         return self.generate(prompt, **kwargs)
@@ -262,7 +265,13 @@ class ChatOpenAI(EngineLM, CachedEngine):
         self, content: List[Union[str, bytes]], system_prompt=None, temperature=0, max_tokens=4000, top_p=0.99, response_format=None
     ):
         sys_prompt_arg = system_prompt if system_prompt else self.system_prompt
-        formatted_content = self._format_content(content)
+        if not self.is_pro_reasoning_model:
+            formatted_content = self._format_content(content)
+        else:
+            # Reuse the gateway formatter that preserves each image's media type.
+            from .martllm import ChatMartLLM
+
+            formatted_content = responses_input(ChatMartLLM._format_content(content))
 
         if self.use_cache:
             cache_key = sys_prompt_arg + json.dumps(formatted_content)
@@ -315,16 +324,10 @@ class ChatOpenAI(EngineLM, CachedEngine):
             else:
                 response_text = response.choices[0].message.content
 
-        # Reasoning models: Pro models using v1/completions
         elif self.is_pro_reasoning_model:
-            response = self.client.responses.create(
-                model=self.model_string,
-                input=str(formatted_content), # NOTE: simple string conversion for now
-                reasoning={
-                    "effort": "medium"
-                },
-            )
-            response_text = response.output[1].content[0].text
+            response_text, usable = self._generate_response(formatted_content)
+            if not usable:
+                return response_text
 
         if self.use_cache:
             self._save_cache(cache_key, response_text)
