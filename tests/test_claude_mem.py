@@ -253,24 +253,27 @@ class ClaudeMemToolTests(unittest.TestCase):
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
 
-            # 1) Short query (<3 chars) must NOT invoke POST /api/context/semantic on empty hits
-            res_short = tool.execute(action="search", project="alpha", query="ab")
-            self.assertEqual(res_short[0]["totalResults"], 0)
-            self.assertEqual([r["path"] for r in state.requests], ["/api/search"])
-            self.assertEqual(state.requests[0]["query"]["format"], ["json"])
-            self.assertEqual(state.requests[0]["query"]["project"], ["alpha"])
+            # 1) Short query (<20 code points, e.g. "ab" and "auth") must NOT invoke POST /api/context/semantic on empty hits
+            for short_q in ("ab", "auth"):
+                state.requests.clear()
+                res_short = tool.execute(action="search", project="alpha", query=short_q)
+                self.assertEqual(res_short[0]["totalResults"], 0)
+                self.assertEqual([r["path"] for r in state.requests], ["/api/search"])
+                self.assertEqual(state.requests[0]["query"]["format"], ["json"])
+                self.assertEqual(state.requests[0]["query"]["project"], ["alpha"])
 
-            # 2) Query >= 3 chars falls back to POST /api/context/semantic and parses #<id>
+            # 2) Query >= 20 code points falls back to POST /api/context/semantic and parses #<id>
             state.requests.clear()
             state.semantic_response = {
                 "context": "## Relevant Past Work\n- #17 Fix auth middleware\n- #23 Rotate keys",
                 "count": 2,
             }
-            res_sem = tool.execute(action="search", project="alpha", query="auth", limit=5)
+            sem_q = "auth middleware rotation"
+            res_sem = tool.execute(action="search", project="alpha", query=sem_q, limit=5)
             self.assertEqual([r["path"] for r in state.requests], ["/api/search", "/api/context/semantic"])
             self.assertEqual(
                 state.requests[1]["body"],
-                {"q": "auth", "project": "alpha", "limit": 5, "format": "index"},
+                {"q": sem_q, "project": "alpha", "limit": 5, "format": "index"},
             )
             self.assertEqual(res_sem[0]["source"], "semantic")
             self.assertEqual(res_sem[0]["observation_ids"], [17, 23])
@@ -341,7 +344,7 @@ class ClaudeMemToolTests(unittest.TestCase):
             state.timeline_response = {"content": [{"type": "text", "text": "#41 ctx\n#42 JWT"}]}
             state.batch_response = {"observations": [{"id": 42, "project": "alpha", "text": "Rotate JWTs"}]}
 
-            res = tool.execute(action="recall", project="alpha", query="JWT rotation", limit=5)
+            res = tool.execute(action="recall", project="alpha", query="JWT rotation decision", limit=5)
             self.assertEqual(
                 [r["path"] for r in state.requests],
                 ["/api/search", "/api/context/semantic", "/api/timeline", "/api/observations/batch"],
@@ -574,12 +577,23 @@ class ClaudeMemToolTests(unittest.TestCase):
                 "content": [
                     {
                         "type": "text",
-                        "text": "User Prompt #1\n| #201 | Fix PR #79 |\n| 10:00 | #203 | Follow-up #44 |",
+                        "text": "User Prompt #1\n| ID | Time | Title |\n|---|---|---|\n| #201 | 09:55 | Fix PR #79 |\n| #203 | 10:00 | Follow-up #44 |",
                     }
                 ]
             }
             tl_ok = tool.execute(action="timeline", project="alpha", anchor=201)
             self.assertEqual(tl_ok[0]["observation_ids"], [201, 203])
+
+            state.timeline_response = {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "| #201 | Fix PR #79 |\n| 10:00 | #203 | Follow-up #44 |",
+                    }
+                ]
+            }
+            tl_headerless = tool.execute(action="timeline", project="alpha", anchor=201)
+            self.assertEqual(tl_headerless[0]["observation_ids"], [201, 203])
 
         # 6. Separate semantic index & timeline ID parsing ignores pipe/title/multiline-prompt #numbers
         with start_loopback_worker() as (base_url, state):
@@ -616,13 +630,162 @@ class ClaudeMemToolTests(unittest.TestCase):
                     {"id": 23, "project": "alpha", "text": "Change job"},
                 ]
             }
-            recall_res = tool.execute(action="recall", query="Release notes job", limit=2)
+            recall_res = tool.execute(action="recall", query="Release notes job sync", limit=2)
             batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
             self.assertEqual(batch_reqs[0]["body"]["ids"], [17, 23])
             self.assertEqual([o["id"] for o in recall_res[0]["observations"]], [17, 23])
 
             tl_only = tool.execute(action="timeline", project="alpha", anchor=17)
             self.assertEqual(tl_only[0]["observation_ids"], [17, 23])
+
+            # 7. @lupantech round-5: "User Prompt #1" in index/row title + PR table & heading inside multiline prompt
+            state.requests.clear()
+            state.semantic_response = {
+                "context": (
+                    "## Relevant Past Work\n"
+                    "- #17 Fix parsing of User Prompt #1\n"
+                    "- #23 Change job"
+                ),
+                "count": 2,
+            }
+            state.timeline_response = {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "### User Prompt #1\n"
+                            "Please check this PR table:\n"
+                            "| PR | Status |\n"
+                            "|---|---|\n"
+                            "| #79 | Ready |\n\n"
+                            "## Related PRs\n"
+                            "- #79\n"
+                            "- #88\n\n"
+                            "| ID | Title | Time |\n"
+                            "|---|---|---|\n"
+                            "| #17 | Fix parsing of User Prompt #1 | 10:00 |\n"
+                            "| #23 | Change job | 10:05 |\n"
+                        ),
+                    }
+                ]
+            }
+            state.batch_response = {
+                "observations": [
+                    {"id": 17, "project": "alpha", "text": "Fix parsing of User Prompt #1"},
+                    {"id": 23, "project": "alpha", "text": "Change job"},
+                ]
+            }
+            recall_lup = tool.execute(action="recall", query="User Prompt parsing fix", limit=2)
+            batch_reqs_lup = [r for r in state.requests if r["path"] == "/api/observations/batch"]
+            self.assertEqual(batch_reqs_lup[0]["body"]["ids"], [17, 23])
+            self.assertEqual([o["id"] for o in recall_lup[0]["observations"]], [17, 23])
+
+            tl_lup_table = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_lup_table[0]["observation_ids"], [17, 23])
+
+            state.timeline_response = {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "### User Prompt #1\n"
+                            "| #79 | Ready |\n"
+                            "## Notes\n"
+                            "- #79\n"
+                            "### Observations\n"
+                            "- #17 Fix parsing of User Prompt #1\n"
+                            "- #23 Change job\n"
+                        ),
+                    }
+                ]
+            }
+            tl_lup_obs_section = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_lup_obs_section[0]["observation_ids"], [17, 23])
+
+    def test_r2_transport_health_and_id_hardening(self):
+        with start_loopback_worker() as (base_url, state):
+            tool = Claude_Mem_Tool(base_url=base_url, token="secret-tok-123", project="alpha")
+            self.assertNotIn("secret-tok-123", repr(tool))
+            self.assertIn("error", tool.execute(action="timeline", project="alpha", anchor=10**25)[0])
+            self.assertIn("error", tool.execute(action="get_observations", project="alpha", ids=[10**25])[0])
+            self.assertEqual(state.requests, [])
+
+            bad_url = Claude_Mem_Tool(base_url="http://127.0.0.1%2eexample.com:37777", project="alpha")
+            self.assertIn("error", bad_url.execute(action="health")[0])
+
+            state.batch_response = {
+                "observations": [
+                    {"id": 10, "project": "alpha", "text": "ok"},
+                    {"project": "alpha", "text": "missing id"},
+                    {"id": "10" * 15, "project": "alpha", "text": "oversized id"},
+                ]
+            }
+            batch_res = tool.execute(action="get_observations", project="alpha", ids=[10])
+            self.assertEqual([o["id"] for o in batch_res[0]["observations"]], [10])
+
+            state.batch_response = {"isError": True, "observations": [{"id": 10, "project": "alpha"}]}
+            self.assertIn("error", tool.execute(action="get_observations", project="alpha", ids=[10])[0])
+
+            # Reject ALL ASCII control characters in project (e.g., NUL byte)
+            state.requests.clear()
+            self.assertIn("error", tool.execute(action="search", project="alpha\x00beta", query="auth")[0])
+            self.assertEqual(state.requests, [])
+
+            # Timeline fails closed on ok=false / success=false before parsing IDs
+            for refusal in (
+                {"ok": False, "content": [{"type": "text", "text": "| #888 | bad |"}]},
+                {"success": False, "content": [{"type": "text", "text": "| #888 | bad |"}]},
+            ):
+                state.timeline_response = refusal
+                tl_ref = tool.execute(action="timeline", project="alpha", anchor=10)
+                self.assertIn("error", tl_ref[0])
+                self.assertEqual(tl_ref[0]["observation_ids"], [])
+
+            # Recall skips >20-digit observation IDs from search results
+            state.requests.clear()
+            state.search_response = {
+                "observations": [
+                    {"id": 10**25, "project": "alpha", "title": "Oversized"},
+                    {"id": 10, "project": "alpha", "title": "Valid"},
+                ],
+                "sessions": [],
+                "prompts": [],
+            }
+            state.timeline_response = {"content": [{"type": "text", "text": "- #10 Valid"}]}
+            state.batch_response = {"observations": [{"id": 10, "project": "alpha", "text": "Valid"}]}
+            rec_bounded = tool.execute(action="recall", project="alpha", query="auth")
+            self.assertEqual([o["id"] for o in rec_bounded[0]["observations"]], [10])
+            batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
+            self.assertEqual(batch_reqs[0]["body"]["ids"], [10])
+
+            # Content-Length != len(raw) (mismatch in either direction) fails closed
+            with patch.object(
+                tool._session,
+                "request",
+            ) as mock_req:
+                fake_resp = type(
+                    "_FakeResp",
+                    (),
+                    {
+                        "status_code": 200,
+                        "headers": {"Content-Length": "2"},
+                        "raw": None,
+                        "iter_content": lambda self, chunk_size=16384: iter([b'{"ok":true}']),
+                        "__enter__": lambda self: self,
+                        "__exit__": lambda self, *a: False,
+                    },
+                )()
+                mock_req.return_value = fake_resp
+                cl_mismatch = tool.execute(action="health")
+                self.assertTrue(cl_mismatch[0]["offline"])
+                self.assertIn("truncated", cl_mismatch[0]["error"])
+
+        # Verify health rejects {} and JSON parser rejects NaN and >4300-digit ints
+        from octotools.tools.claude_mem.tool import _bounded_parse_int, _reject_non_finite_constant
+        with self.assertRaises(ValueError):
+            json.loads('{"count": NaN}', parse_constant=_reject_non_finite_constant)
+        with self.assertRaises(ValueError):
+            json.loads('{"n": ' + ("9" * 4301) + '}', parse_int=_bounded_parse_int)
 
         # Extra redaction edge cases: stray </private>, '<' in quoted attr, oversized attr fail-closed, Markdown _sk-..._
         edge_text = (

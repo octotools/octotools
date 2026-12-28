@@ -1,3 +1,5 @@
+import ipaddress
+import json
 import os
 import re
 from typing import Any
@@ -18,7 +20,10 @@ HOSTED_MCP_URL = "https://cmem.ai/api/mcp"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_LIMIT = 50
 _MAX_DEPTH = 25
-_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_RESPONSE_BYTES = 1 * 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_INT_DIGITS = 4300
+_MAX_OBS_ID_DIGITS = 20
 _DEFAULT_TIMEOUT = 10
 
 _MAX_PRIVATE_PASSES = 64
@@ -40,20 +45,57 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?<![A-Za-z0-9])xox[bpas]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])"), "[REDACTED_SLACK_TOKEN]"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{6,}(?![A-Za-z0-9._~+/=-])"), "Bearer [REDACTED_TOKEN]"),
 )
-_USER_PROMPT_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*|\*\*|💬\s*)*.*?\bUser\s+Prompt\s*#\d+\b", re.IGNORECASE)
-_TIMELINE_BOUNDARY_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+(?!User\s+Prompt\b)|---+|___+|\*\*\*|"
-    r"(?:\*\*)?Observation\s+#\d+|\|\s*(?:ID|Time|Date|#)\s*\|)",
+_USER_PROMPT_HEADING_RE = re.compile(
+    r"^\s*(?:(?:#{1,6}\s+|💬\s*|\*\*\s*){0,3})User\s+Prompt\s*#\d+\b",
     re.IGNORECASE,
 )
-_SEMANTIC_INDEX_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d+)\b")
-_TIMELINE_LINE_ID_RE = re.compile(
-    r"^\s*(?:(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d+)\b"
-    r"|\bObservation\s+#(\d+)\b"
-    r"|#(\d+)\s+\S)"
+_WORKER_OBS_SECTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+(?:(?:💬|📋|🔍|🧠|⏱️?)\s*)?"
+    r"(?:Observations?|Timeline|Relevant\s+(?:Observations?|Past\s+Work|Context|Memories)|"
+    r"Context\s+Timeline|Memory\s+Timeline)\b"
+    r"|(?:#{1,6}\s+|\*\*\s*)?Observation\s+#\d+\b)",
+    re.IGNORECASE,
 )
-_TABLE_CELL_ID_RE = re.compile(r"^(?:\*\*|\[)?#(\d+)(?:\*\*|\])?$")
+_TIMELINE_BOUNDARY_RE = _WORKER_OBS_SECTION_RE
+_SEMANTIC_INDEX_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b")
+_TIMELINE_LINE_ID_RE = re.compile(
+    r"^\s*(?:(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b"
+    r"|\bObservation\s+#(\d{1,20})\b"
+    r"|#(\d{1,20})\s+\S)"
+)
+_TABLE_CELL_ID_RE = re.compile(r"^(?:\*\*|\[)?#(\d{1,20})(?:\*\*|\])?$")
 _TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
+_WORKER_TABLE_META_COLS = frozenset(
+    {"title", "time", "date", "type", "summary", "read", "work", "t", "tokens", "created", "observation"}
+)
+
+
+def _is_worker_timeline_table_header(stripped_line: str) -> int | None:
+    """Return ID column index when line is a recognizable worker timeline table header."""
+    if not stripped_line.startswith("|") or _TABLE_SEP_RE.match(stripped_line):
+        return None
+    cells = [c.strip() for c in stripped_line.strip("|").split("|")]
+    header_idx = next(
+        (idx for idx, cell in enumerate(cells) if cell.lower() in {"id", "#"}),
+        None,
+    )
+    if header_idx is not None and any(c.lower() in _WORKER_TABLE_META_COLS for c in cells):
+        return header_idx
+    return None
+
+
+def _bounded_obs_id(raw: str | int | None) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 1 <= raw < 10**_MAX_OBS_ID_DIGITS else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or not s.isascii() or not s.isdigit() or len(s) > _MAX_OBS_ID_DIGITS:
+            return None
+        val = int(s)
+        return val if val > 0 else None
+    return None
 
 
 def _no_netrc_auth(request: requests.PreparedRequest) -> requests.PreparedRequest:
@@ -61,13 +103,30 @@ def _no_netrc_auth(request: requests.PreparedRequest) -> requests.PreparedReques
     return request
 
 
+def _is_loopback_host(host: str) -> bool:
+    lowered = host.strip().lower()
+    if lowered == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(lowered)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
+
+
 def _validate_worker_url(raw_url: str | None) -> str:
     url = (raw_url or DEFAULT_WORKER_URL).strip().rstrip("/")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("CLAUDE_MEM_URL must not contain control characters.")
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("CLAUDE_MEM_URL must use http or https.")
+    if "%" in (parsed.netloc or ""):
+        raise ValueError("CLAUDE_MEM_URL host must not contain percent-encoding.")
     host = (parsed.hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
+    if not _is_loopback_host(host):
         raise ValueError("CLAUDE_MEM_URL host must be loopback (127.0.0.1, localhost, or ::1).")
     if parsed.username or parsed.password:
         raise ValueError("CLAUDE_MEM_URL must not contain userinfo.")
@@ -230,15 +289,15 @@ def _parse_semantic_index_ids(text: str) -> list[int]:
             if cells:
                 cell_match = _TABLE_CELL_ID_RE.match(cells[0])
                 if cell_match is not None:
-                    obs_id = int(cell_match.group(1))
-                    if obs_id > 0 and obs_id not in seen:
+                    obs_id = _bounded_obs_id(cell_match.group(1))
+                    if obs_id is not None and obs_id not in seen:
                         seen.add(obs_id)
                         ids.append(obs_id)
             continue
         line_match = _SEMANTIC_INDEX_LINE_RE.match(line)
         if line_match is not None:
-            obs_id = int(line_match.group(1))
-            if obs_id > 0 and obs_id not in seen:
+            obs_id = _bounded_obs_id(line_match.group(1))
+            if obs_id is not None and obs_id not in seen:
                 seen.add(obs_id)
                 ids.append(obs_id)
     return ids
@@ -260,8 +319,13 @@ def _parse_timeline_ids(text: str) -> list[int]:
             in_user_prompt = True
             table_id_col = None
             continue
+        header_idx = _is_worker_timeline_table_header(stripped)
         if in_user_prompt:
-            if _TIMELINE_BOUNDARY_RE.match(line) or stripped.startswith("|"):
+            if header_idx is not None:
+                in_user_prompt = False
+                table_id_col = header_idx
+                continue
+            if _WORKER_OBS_SECTION_RE.match(line):
                 in_user_prompt = False
             else:
                 continue
@@ -270,21 +334,15 @@ def _parse_timeline_ids(text: str) -> list[int]:
             if _TABLE_SEP_RE.match(stripped):
                 continue
             cells = [c.strip() for c in stripped.strip("|").split("|")]
-            header_idx = next(
-                (idx for idx, cell in enumerate(cells) if cell.lower() in {"id", "#"}),
-                None,
-            )
-            if header_idx is not None and any(
-                c.lower() in {"title", "time", "date", "type", "summary"} for c in cells
-            ):
+            if header_idx is not None:
                 table_id_col = header_idx
                 continue
 
             if table_id_col is not None and table_id_col < len(cells):
                 cell_match = _TABLE_CELL_ID_RE.match(cells[table_id_col])
                 if cell_match is not None:
-                    obs_id = int(cell_match.group(1))
-                    if obs_id > 0 and obs_id not in seen:
+                    obs_id = _bounded_obs_id(cell_match.group(1))
+                    if obs_id is not None and obs_id not in seen:
                         seen.add(obs_id)
                         ids.append(obs_id)
                 continue
@@ -293,8 +351,8 @@ def _parse_timeline_ids(text: str) -> list[int]:
             for idx in range(min(2, len(cells))):
                 cell_match = _TABLE_CELL_ID_RE.match(cells[idx])
                 if cell_match is not None:
-                    obs_id = int(cell_match.group(1))
-                    if obs_id > 0 and obs_id not in seen:
+                    obs_id = _bounded_obs_id(cell_match.group(1))
+                    if obs_id is not None and obs_id not in seen:
                         seen.add(obs_id)
                         ids.append(obs_id)
                     break
@@ -304,14 +362,71 @@ def _parse_timeline_ids(text: str) -> list[int]:
         line_match = _TIMELINE_LINE_ID_RE.match(line)
         if line_match is not None:
             raw_id = line_match.group(1) or line_match.group(2) or line_match.group(3)
-            obs_id = int(raw_id)
-            if obs_id > 0 and obs_id not in seen:
+            obs_id = _bounded_obs_id(raw_id)
+            if obs_id is not None and obs_id not in seen:
                 seen.add(obs_id)
                 ids.append(obs_id)
     return ids
 
 
-def _filter_by_project(items: Any, project: str) -> list[dict[str, Any]]:
+def _bounded_parse_int(raw: str) -> int:
+    digits = raw[1:] if raw.startswith("-") else raw
+    if len(digits) > _MAX_JSON_INT_DIGITS:
+        raise ValueError("JSON integer exceeded maximum digit limit")
+    return int(raw)
+
+
+def _reject_non_finite_constant(val: str) -> Any:
+    raise ValueError(f"Invalid non-finite JSON constant: {val}")
+
+
+def _check_json_depth(value: Any, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("JSON nesting depth exceeded maximum limit")
+        if isinstance(current, dict):
+            for v in current.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(current, list):
+            for v in current:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+
+
+def _parse_content_length_headers(response: requests.Response) -> tuple[int | None, str | None]:
+    raw_headers = getattr(getattr(response, "raw", None), "headers", None)
+    raw_values: list[str] = []
+    if raw_headers is not None and hasattr(raw_headers, "get_all"):
+        raw_values = [str(v) for v in raw_headers.get_all("Content-Length") or []]
+    elif "Content-Length" in response.headers:
+        raw_values = [str(response.headers["Content-Length"])]
+
+    if not raw_values:
+        return None, None
+    if len(raw_values) > 1:
+        return None, "Claude-Mem response contained conflicting Content-Length headers."
+    token = raw_values[0].strip()
+    if not token or not token.isascii() or not token.isdigit():
+        return None, "Claude-Mem response contained invalid Content-Length header."
+    normalized = token.lstrip("0") or "0"
+    if len(normalized) > _MAX_OBS_ID_DIGITS:
+        return None, "Claude-Mem response exceeded 1 MiB."
+    expected = int(normalized)
+    if expected > _MAX_RESPONSE_BYTES:
+        return None, "Claude-Mem response exceeded 1 MiB."
+    return expected, None
+
+
+def _is_payload_refusal(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return data.get("isError") is True or data.get("ok") is False or data.get("success") is False
+
+
+def _filter_by_project(items: Any, project: str, *, require_id: bool = False) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         return []
     filtered: list[dict[str, Any]] = []
@@ -320,6 +435,8 @@ def _filter_by_project(items: Any, project: str) -> list[dict[str, Any]]:
             continue
         item_project = item.get("project")
         if not isinstance(item_project, str) or item_project.strip() != project:
+            continue
+        if require_id and _bounded_obs_id(item.get("id")) is None:
             continue
         filtered.append(item)
     return filtered
@@ -456,36 +573,37 @@ class Claude_Mem_Tool(BaseTool):
                         "status_code": response.status_code,
                         "error": f"Claude-Mem worker returned HTTP {response.status_code}.",
                     }
-                expected_length: int | None = None
-                content_length_raw = response.headers.get("Content-Length")
-                if content_length_raw is not None:
-                    try:
-                        expected_length = int(content_length_raw.strip())
-                    except ValueError:
-                        expected_length = None
-                    if expected_length is not None and expected_length > _MAX_RESPONSE_BYTES:
-                        return None, {"error": "Claude-Mem response exceeded 2 MiB."}
+                expected_length, cl_err = _parse_content_length_headers(response)
+                if cl_err is not None:
+                    return None, {"error": cl_err}
                 raw = bytearray()
                 for chunk in response.iter_content(chunk_size=16384):
                     raw.extend(chunk)
                     if len(raw) > _MAX_RESPONSE_BYTES:
-                        return None, {"error": "Claude-Mem response exceeded 2 MiB."}
-                if expected_length is not None and len(raw) < expected_length:
+                        return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+                if expected_length is not None and len(raw) != expected_length:
                     return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
-                import json
-
-                return json.loads(raw), None
+                parsed = json.loads(
+                    raw.decode("utf-8"),
+                    parse_constant=_reject_non_finite_constant,
+                    parse_int=_bounded_parse_int,
+                )
+                _check_json_depth(parsed)
+                return parsed, None
         except requests.RequestException:
             return None, {"offline": True, "error": "Claude-Mem worker is unreachable."}
         except (ValueError, UnicodeDecodeError, RecursionError):
             return None, {"error": "Claude-Mem worker returned invalid JSON."}
 
+    def __repr__(self) -> str:
+        return f"Claude_Mem_Tool(project={self.default_project!r}, has_token={bool(self._explicit_token)})"
+
     @staticmethod
     def _validate_project(project: str | None) -> str | None:
-        if not isinstance(project, str) or not project.strip():
+        if not isinstance(project, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in project):
             return None
         cleaned = project.strip()
-        if "\r" in cleaned or "\n" in cleaned:
+        if not cleaned:
             return None
         return cleaned
 
@@ -499,9 +617,18 @@ class Claude_Mem_Tool(BaseTool):
         data, err = self._request_json("GET", "/api/health", include_auth=False)
         if err is not None:
             return [err]
-        if isinstance(data, dict):
-            return [{"offline": False, **data}]
-        return [{"offline": False, "status": "ok"}]
+        if not isinstance(data, dict) or _is_payload_refusal(data) or data.get("healthy") is False:
+            return [{"offline": True, "error": "Claude-Mem worker returned an unhealthy or malformed payload."}]
+        status = data.get("status")
+        healthy = (
+            data.get("ok") is True
+            or data.get("success") is True
+            or data.get("healthy") is True
+            or (isinstance(status, str) and status.strip().lower() in {"ok", "healthy", "ready"})
+        )
+        if not healthy:
+            return [{"offline": True, "error": "Claude-Mem worker did not confirm healthy status."}]
+        return [{"offline": False, **data}]
 
     def _search(
         self,
@@ -529,7 +656,7 @@ class Claude_Mem_Tool(BaseTool):
         data, err = self._request_json("GET", "/api/search", params=params)
         if err is not None:
             return [err]
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or _is_payload_refusal(data):
             return [{"error": "Claude-Mem search returned an invalid payload."}]
 
         observations = _filter_by_project(data.get("observations"), project)
@@ -551,7 +678,7 @@ class Claude_Mem_Tool(BaseTool):
                 }
             ]
 
-        if len(clean_query) >= 3:
+        if len(clean_query) >= 20:
             sem_data, sem_err = self._request_json(
                 "POST",
                 "/api/context/semantic",
@@ -564,20 +691,21 @@ class Claude_Mem_Tool(BaseTool):
             )
             if sem_err is not None:
                 return [sem_err]
-            if isinstance(sem_data, dict):
-                context_text = sem_data.get("context") or ""
-                if isinstance(context_text, str) and context_text.strip():
-                    parsed_ids = _parse_semantic_index_ids(context_text)[:limit]
-                    return [
-                        {
-                            "source": "semantic",
-                            "project": project,
-                            "query": clean_query,
-                            "context": context_text,
-                            "observation_ids": parsed_ids,
-                            "count": sem_data.get("count", len(parsed_ids)),
-                        }
-                    ]
+            if not isinstance(sem_data, dict) or _is_payload_refusal(sem_data):
+                return [{"error": "Claude-Mem semantic search returned an invalid payload."}]
+            context_text = sem_data.get("context") or ""
+            if isinstance(context_text, str) and context_text.strip():
+                parsed_ids = _parse_semantic_index_ids(context_text)[:limit]
+                return [
+                    {
+                        "source": "semantic",
+                        "project": project,
+                        "query": clean_query,
+                        "context": context_text,
+                        "observation_ids": parsed_ids,
+                        "count": sem_data.get("count", len(parsed_ids)),
+                    }
+                ]
 
         return [
             {
@@ -605,7 +733,7 @@ class Claude_Mem_Tool(BaseTool):
             return [{"error": "query must be a string."}]
         if has_anchor == has_query:
             return [{"error": "timeline requires exactly one of anchor or query (mutually exclusive)."}]
-        if has_anchor and (type(anchor) is not int or anchor <= 0):
+        if has_anchor and _bounded_obs_id(anchor) is None:
             return [{"error": "anchor must be a positive integer."}]
 
         params: dict[str, Any] = {
@@ -623,6 +751,29 @@ class Claude_Mem_Tool(BaseTool):
             return [err]
         if not isinstance(data, dict):
             return [{"error": "Claude-Mem timeline returned an invalid payload."}]
+        if _is_payload_refusal(data):
+            err_msg = data.get("error") or data.get("reason")
+            if not isinstance(err_msg, str) or not err_msg.strip():
+                raw_content = data.get("content")
+                if isinstance(raw_content, list):
+                    err_msg = "\n".join(
+                        block["text"]
+                        for block in raw_content
+                        if isinstance(block, dict) and isinstance(block.get("text"), str)
+                    )
+            return [
+                {
+                    "source": "timeline",
+                    "project": project,
+                    "text": "",
+                    "observation_ids": [],
+                    "error": (
+                        err_msg.strip()
+                        if isinstance(err_msg, str) and err_msg.strip()
+                        else "Claude-Mem timeline returned an error."
+                    ),
+                }
+            ]
 
         content = data.get("content")
         text_parts: list[str] = []
@@ -631,16 +782,6 @@ class Claude_Mem_Tool(BaseTool):
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     text_parts.append(block["text"])
         timeline_text = "\n".join(text_parts)
-        if data.get("isError") is True:
-            return [
-                {
-                    "source": "timeline",
-                    "project": project,
-                    "text": timeline_text,
-                    "observation_ids": [],
-                    "error": timeline_text or "Claude-Mem timeline returned an error.",
-                }
-            ]
         return [
             {
                 "source": "timeline",
@@ -654,7 +795,7 @@ class Claude_Mem_Tool(BaseTool):
         if not isinstance(ids, list) or not ids:
             return [{"error": "ids must be a nonempty list of positive integers."}]
         for item in ids:
-            if type(item) is not int or item <= 0:
+            if _bounded_obs_id(item) is None:
                 return [{"error": "ids must be a nonempty list of positive integers."}]
 
         data, err = self._request_json(
@@ -672,12 +813,12 @@ class Claude_Mem_Tool(BaseTool):
 
         if isinstance(data, list):
             raw_observations = data
-        elif isinstance(data, dict) and isinstance(data.get("observations"), list):
+        elif isinstance(data, dict) and not _is_payload_refusal(data) and isinstance(data.get("observations"), list):
             raw_observations = data["observations"]
         else:
             return [{"error": "Claude-Mem observations batch returned an invalid payload."}]
 
-        observations = _filter_by_project(raw_observations, project)[:limit]
+        observations = _filter_by_project(raw_observations, project, require_id=True)[:limit]
         return [
             {
                 "source": "observations",
@@ -706,8 +847,8 @@ class Claude_Mem_Tool(BaseTool):
             candidate_ids = list(first.get("observation_ids") or [])
         else:
             for item in first.get("observations") or []:
-                obs_id = item.get("id")
-                if type(obs_id) is int and obs_id > 0:
+                obs_id = _bounded_obs_id(item.get("id"))
+                if obs_id is not None:
                     candidate_ids.append(obs_id)
 
         if not candidate_ids:
@@ -806,7 +947,7 @@ class Claude_Mem_Tool(BaseTool):
         if err is not None:
             return [err]
         if isinstance(data, dict) and (
-            data.get("success") is False or data.get("saved") is False or data.get("ok") is False
+            _is_payload_refusal(data) or data.get("saved") is False
         ):
             reason = str(data.get("reason") or data.get("error") or "Claude-Mem worker refused save.")
             return [
