@@ -1,7 +1,9 @@
 import os
+import re
 
 import platformdirs
 from openai import BadRequestError, OpenAI, UnprocessableEntityError
+from openai.lib._parsing._responses import type_to_text_format_param
 
 from .base import CachedEngine
 from .gateway import ChatGateway, _one_per_name
@@ -62,9 +64,12 @@ class ChatXindu(ChatGateway):
     def _try_parse(self, params, response_format):
         if self.model_string != RESPONSES_MODEL:
             return super()._try_parse(params, response_format)
+        # The pinned SDK's parse() validates each text part separately. Use
+        # its strict request schema, then validate the complete reply once.
         try:
-            result = self.client.responses.parse(
-                text_format=response_format, **self._responses_params(**params)
+            result = self.client.responses.create(
+                text={"format": type_to_text_format_param(response_format)},
+                **self._responses_params(**params),
             )
         except (BadRequestError, UnprocessableEntityError) as err:
             if not self._rejects_text_format(err):
@@ -73,9 +78,7 @@ class ChatXindu(ChatGateway):
             self._structured_unsupported = True
             return None
         text, usable = read_response_text(result)
-        if not usable or result.output_parsed is None:
-            return text
-        return result.output_parsed
+        return response_format.model_validate_json(text) if usable else text
 
     @staticmethod
     def _rejects_text_format(err):
@@ -83,14 +86,15 @@ class ChatXindu(ChatGateway):
             return False
         if err.param == "text.format" and err.code == "unsupported_parameter":
             return True
-        detail = err.message.lower().replace("'", "").replace('"', "")
-        return any(
-            phrase in detail
-            for phrase in (
-                "unsupported parameter: text.format",
-                "does not support text.format",
-                "text.format is not supported",
-                "text.format unsupported",
+        # An unsupported field inside a schema says nothing about support
+        # for the format itself. Only match the whole parameter name.
+        message = err.body.get("message") if isinstance(err.body, dict) else err.message
+        detail = str(message).lower().replace("'", "").replace('"', "").replace("`", "")
+        return bool(
+            re.search(
+                r"(?:unsupported parameter:|does not support)\s+text\.format(?=$|[\s,;:]|\.(?:\s|$))"
+                r"|(?:^|\s)text\.format (?:is not supported|unsupported)\b",
+                detail,
             )
         )
 

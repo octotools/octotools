@@ -106,6 +106,16 @@ class OpenAIResponsesTests(unittest.TestCase):
         self.assertIn("incomplete", result["message"])
         self.assertEqual(len(self.requests), 1)
 
+    def test_completed_response_with_unfinished_message_is_not_cached(self):
+        self.output = [message("P"), dict(message("ar"), status="incomplete")]
+        result = self.engine.generate("Capital?")
+        self.assertIn("incomplete", result["message"])
+        self.assertEqual(list(self.engine.cache.iterkeys()), [])
+        self.output = [message("Paris")]
+        for _ in range(2):
+            self.assertEqual(self.engine.generate("Capital?"), "Paris")
+        self.assertEqual(len(self.requests), 2)
+
     def test_refusal_and_empty_messages_are_not_cached(self):
         refusal = message()
         refusal["content"] = [{"type": "refusal", "refusal": "Cannot answer."}]

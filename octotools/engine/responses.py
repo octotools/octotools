@@ -25,6 +25,8 @@ def read_response_text(result):
         raise ValueError(f"Response was {result.status}.")
     for item in result.output:
         if item.type == "message":
+            if item.status != "completed":
+                raise ValueError(f"Response message was {item.status}.")
             for part in item.content:
                 if part.type == "refusal":
                     return part.refusal, False

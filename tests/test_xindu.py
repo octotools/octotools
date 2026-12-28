@@ -7,10 +7,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx
-from openai import BadRequestError, OpenAI
-from pydantic import BaseModel
+from openai import BadRequestError, OpenAI, UnprocessableEntityError
+from pydantic import BaseModel, Field, ValidationError
 
 from octotools.engine.factory import create_llm_engine
+from octotools.models.formatters import MemoryVerification
 from octotools.solver import construct_solver
 from octotools.tools.keenable_search import tool as search_tool
 
@@ -22,6 +23,10 @@ class Answer(BaseModel):
     value: str
 
 
+class City(BaseModel):
+    city: str = Field(min_length=2)
+
+
 class XinduTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
@@ -31,6 +36,8 @@ class XinduTests(unittest.TestCase):
         self.format_error = None
         self.plain_replies = iter(())
         self.status = "completed"
+        self.message_status = "completed"
+        self.split_format = None
         self.enterContext(
             patch.dict(
                 os.environ,
@@ -68,9 +75,15 @@ class XinduTests(unittest.TestCase):
                 if fmt
                 else next(self.plain_replies, self.text)
             )
-            content = {"type": "output_text", "text": text, "annotations": []}
+            parts = [text]
+            if fmt and fmt["name"] == self.split_format:
+                parts = [text[:5], text[5:]]
+            content = [
+                {"type": "output_text", "text": part, "annotations": []}
+                for part in parts
+            ]
             if self.refusal:
-                content = {"type": "refusal", "refusal": self.refusal}
+                content = [{"type": "refusal", "refusal": self.refusal}]
             return httpx.Response(
                 200,
                 json={
@@ -83,8 +96,8 @@ class XinduTests(unittest.TestCase):
                             "id": "msg_1",
                             "type": "message",
                             "role": "assistant",
-                            "status": self.status,
-                            "content": [content],
+                            "status": self.message_status,
+                            "content": content,
                         }
                     ],
                 },
@@ -207,24 +220,75 @@ class XinduTests(unittest.TestCase):
         )
         self.assertEqual(len(self.requests), 5)
 
-    def test_successful_unparsed_text_does_not_trigger_another_generation(self):
+    def test_invalid_structured_reply_does_not_trigger_another_generation(self):
         engine = create_llm_engine(GPT)
-        result = Mock(
-            status="completed",
-            output=[],
-            output_text="Already answered",
-            output_parsed=None,
-        )
-        with patch.object(
-            engine.client.responses, "parse", return_value=result
-        ) as parse:
-            self.assertEqual(
-                engine.generate("q", response_format=Answer), "Already answered"
-            )
-        parse.assert_called_once()
-        self.assertEqual(self.requests, [])
+        self.replies["Answer"] = {"wrong_field": "Paris"}
+        with self.assertRaises(ValidationError):
+            engine.generate("q", response_format=Answer)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_nested_format_error_does_not_disable_other_schemas(self):
+        for status, exception in (
+            (400, BadRequestError),
+            (422, UnprocessableEntityError),
+        ):
+            with self.subTest(status=status):
+                engine = create_llm_engine(GPT)
+                self.requests.clear()
+                self.format_error = (
+                    status,
+                    {
+                        "message": "Unsupported parameter: 'text.format.schema.properties.city.minLength'"
+                    },
+                )
+                with self.assertRaises(exception):
+                    engine.generate("q", response_format=City)
+                self.format_error = None
+                self.assertEqual(
+                    engine.generate("q", response_format=Answer), Answer(value="Paris")
+                )
+                self.assertEqual(
+                    [
+                        json.loads(r.content)["text"]["format"]["name"]
+                        for r in self.requests
+                    ],
+                    ["City", "Answer"],
+                )
+
+    def test_unfinished_message_cannot_supply_text_or_a_stop_signal(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("platformdirs.user_cache_dir", return_value=root))
+        self.text = "Par"
+        self.message_status = "incomplete"
+        self.replies["MemoryVerification"] = {
+            "analysis": "partial",
+            "stop_signal": True,
+        }
+        engine = create_llm_engine(GPT, use_cache=True)
+        with engine.cache:
+            for fmt in (None, MemoryVerification):
+                with (
+                    self.subTest(fmt=fmt),
+                    self.assertRaisesRegex(ValueError, "incomplete"),
+                ):
+                    engine.generate("q", response_format=fmt)
+            self.assertEqual(list(engine.cache.iterkeys()), [])
+        self.message_status = "completed"
+        self.text = "Paris"
+        fresh = create_llm_engine(GPT, use_cache=True)
+        with fresh.cache:
+            self.assertEqual(fresh.generate("q"), "Paris")
+        self.assertEqual(len(self.requests), 3)
 
     def test_responses_solver_plans_calls_a_tool_and_verifies(self):
+        self.run_solver()
+
+    def test_solver_handles_split_tool_command(self):
+        self.split_format = "ToolCommand"
+        self.run_solver()
+
+    def test_solver_handles_split_verification(self):
+        self.split_format = "MemoryVerification"
         self.run_solver()
 
     def test_responses_solver_continues_after_explicit_format_rejection(self):
@@ -306,3 +370,13 @@ class XinduTests(unittest.TestCase):
         self.assertEqual(result["final_output"], "Paris")
         self.assertEqual(result["step_count"], 1)
         self.assertTrue(all(r.url.path == "/v1/responses" for r in self.requests))
+        if self.split_format:
+            formats = [
+                json.loads(r.content)["text"]["format"]
+                for r in self.requests
+                if "text" in json.loads(r.content)
+            ]
+            self.assertEqual([fmt["name"] for fmt in formats], list(self.replies))
+            for fmt in formats:
+                self.assertTrue(fmt["strict"])
+                self.assertFalse(fmt["schema"]["additionalProperties"])
