@@ -51,6 +51,12 @@ _USER_PROMPT_HEADING_RE = re.compile(
     r"^\s*(?:(?:#{1,6}\s+|💬\s*|\*\*\s*){0,3})User\s+Prompt\s*#\d+\b",
     re.IGNORECASE,
 )
+_QUERY_ECHO_OPEN_RE = re.compile(
+    r"^(?:\s*#{1,6}\s+)?(?:Timeline\s+for\s+query:\s*|No\s+observations\s+found\s+matching\s+|Found\s+observation\s+matching\s+)(.*)$",
+    re.IGNORECASE,
+)
+_QUERY_ECHO_NO_MATCH_END_RE = re.compile(r'"\.\s*Try\s+a\s+different\s+search\s+query\.?$', re.IGNORECASE)
+_QUERY_ECHO_NO_CTX_END_RE = re.compile(r'",\s*but\s+no\s+timeline\s+context\s+available\b', re.IGNORECASE)
 _SEMANTIC_INDEX_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b")
 _TIMELINE_LINE_ID_RE = re.compile(
     r"^\s*(?:(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b"
@@ -321,16 +327,79 @@ def _parse_semantic_index_ids(text: str) -> list[int]:
     return ids
 
 
-def _parse_timeline_ids(text: str) -> list[int]:
+def _mask_timeline_query_echo(text: str, query: str | None) -> str:
+    """Replace an exact echoed timeline query string with empty quotes for ID parsing only."""
+    if not text or not isinstance(query, str) or not query:
+        return text
+    masked = text
+    for prefix in (
+        "Timeline for query: ",
+        "No observations found matching ",
+        "Found observation matching ",
+    ):
+        needle = f'{prefix}"{query}"'
+        if needle in masked:
+            masked = masked.replace(needle, f'{prefix}""')
+    return masked
+
+
+def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
     """Extract observation IDs strictly from timeline observation row ID columns."""
     seen: set[int] = set()
     ids: list[int] = []
     in_user_prompt = False
+    in_query_echo = False
+    query_echo_quotes = 0
     pending_obs_header: tuple[int, int] | None = None
     table_id_col: int | None = None
 
-    for line in (text or "").splitlines():
+    parse_text = _mask_timeline_query_echo(text or "", query)
+    for line in parse_text.splitlines():
         stripped = line.strip()
+        if in_query_echo:
+            if pending_obs_header is not None:
+                id_col, expected_cols = pending_obs_header
+                if _is_matching_table_separator(stripped, expected_cols):
+                    in_query_echo = False
+                    table_id_col = id_col
+                    pending_obs_header = None
+                    continue
+                pending_obs_header = None
+            full_header = _is_full_worker_obs_table_header(stripped)
+            if full_header is not None:
+                pending_obs_header = full_header
+                continue
+            query_echo_quotes += stripped.count('"')
+            if _QUERY_ECHO_NO_MATCH_END_RE.search(stripped) or _QUERY_ECHO_NO_CTX_END_RE.search(stripped):
+                in_query_echo = False
+                continue
+            if stripped.endswith('"') and query_echo_quotes % 2 == 0:
+                in_query_echo = False
+                continue
+            if stripped.startswith("**Anchor:** Observation #") or stripped.startswith("**Window:** "):
+                in_query_echo = False
+            continue
+
+        echo_match = _QUERY_ECHO_OPEN_RE.match(line)
+        if echo_match is not None:
+            rest = echo_match.group(1)
+            rest_lstrip = rest.lstrip()
+            rest_rstrip = rest.rstrip()
+            if rest_lstrip.startswith('"'):
+                quote_count = rest_rstrip.count('"')
+                if (
+                    _QUERY_ECHO_NO_MATCH_END_RE.search(rest_rstrip)
+                    or _QUERY_ECHO_NO_CTX_END_RE.search(rest_rstrip)
+                    or (rest_rstrip.endswith('"') and quote_count >= 2 and quote_count % 2 == 0)
+                ):
+                    continue
+                in_query_echo = True
+                query_echo_quotes = quote_count
+                pending_obs_header = None
+                table_id_col = None
+                continue
+            continue
+
         if _USER_PROMPT_HEADING_RE.match(line):
             in_user_prompt = True
             pending_obs_header = None
@@ -499,21 +568,40 @@ def _read_bounded_response_body(
                     return None, {"error": "Claude-Mem response exceeded 1 MiB."}
                 continue
 
-            remaining = _MAX_RESPONSE_BYTES + 1 - len(decoded)
-            if encoding == "deflate" and decompressor is None:
-                try:
-                    decompressor = zlib.decompressobj()
-                    out = decompressor.decompress(chunk, remaining)
-                except zlib.error:
-                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                    out = decompressor.decompress(chunk, remaining)
-            else:
-                assert decompressor is not None
-                out = decompressor.decompress(chunk, remaining)
+            pending = chunk
+            while pending:
+                remaining = _MAX_RESPONSE_BYTES + 1 - len(decoded)
+                if encoding == "deflate" and decompressor is None:
+                    try:
+                        decompressor = zlib.decompressobj()
+                        out = decompressor.decompress(pending, remaining)
+                    except zlib.error:
+                        decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                        out = decompressor.decompress(pending, remaining)
+                else:
+                    assert decompressor is not None
+                    if decompressor.eof:
+                        if encoding == "gzip":
+                            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        else:
+                            return None, {"error": "Claude-Mem worker returned invalid compressed response."}
+                    out = decompressor.decompress(pending, remaining)
 
-            decoded.extend(out)
-            if len(decoded) > _MAX_RESPONSE_BYTES or decompressor.unconsumed_tail:
-                return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+                decoded.extend(out)
+                if len(decoded) > _MAX_RESPONSE_BYTES or decompressor.unconsumed_tail:
+                    return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+
+                if decompressor.eof:
+                    rem_flush = _MAX_RESPONSE_BYTES + 1 - len(decoded)
+                    tail = decompressor.flush(rem_flush)
+                    decoded.extend(tail)
+                    if len(decoded) > _MAX_RESPONSE_BYTES:
+                        return None, {"error": "Claude-Mem response exceeded 1 MiB."}
+                    pending = decompressor.unused_data
+                    if encoding == "deflate" and pending:
+                        return None, {"error": "Claude-Mem worker returned invalid compressed response."}
+                else:
+                    pending = b""
     except zlib.error:
         if expected_length is not None and wire_bytes != expected_length:
             return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
@@ -522,7 +610,9 @@ def _read_bounded_response_body(
     if expected_length is not None and wire_bytes != expected_length:
         return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
 
-    if encoding is not None and decompressor is not None:
+    if encoding is not None:
+        if decompressor is None:
+            return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
         try:
             remaining = _MAX_RESPONSE_BYTES + 1 - len(decoded)
             tail = decompressor.flush(remaining)
@@ -531,7 +621,7 @@ def _read_bounded_response_body(
         decoded.extend(tail)
         if len(decoded) > _MAX_RESPONSE_BYTES:
             return None, {"error": "Claude-Mem response exceeded 1 MiB."}
-        if encoding == "gzip" and not decompressor.eof:
+        if not decompressor.eof or decompressor.unused_data:
             return None, {"offline": True, "error": "Claude-Mem worker returned truncated response."}
 
     return bytes(decoded), None
@@ -907,7 +997,10 @@ class Claude_Mem_Tool(BaseTool):
                 "source": "timeline",
                 "project": project,
                 "text": timeline_text,
-                "observation_ids": _parse_timeline_ids(timeline_text),
+                "observation_ids": _parse_timeline_ids(
+                    timeline_text,
+                    query=params.get("query") if not has_anchor else None,
+                ),
             }
         ]
 

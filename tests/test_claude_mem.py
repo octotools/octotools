@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from octotools.tools.claude_mem.tool import (
     LOCAL_MCP_COMMAND,
     USER_AGENT,
     Claude_Mem_Tool,
+    _parse_timeline_ids,
     redact_metadata,
     redact_sensitive,
 )
@@ -723,6 +725,54 @@ class ClaudeMemToolTests(unittest.TestCase):
             tl_lup_heading = tool.execute(action="timeline", project="alpha", anchor=17)
             self.assertEqual(tl_lup_heading[0]["observation_ids"], [17, 23])
 
+            # 8. @lupantech round-7: multiline timeline(query=...) echo must not leak #79
+            #    while preserving the original text on both "no matches" and real result payloads.
+            multiline_query = "Review PRs:\n- #79 Fix parser"
+            no_match_text = (
+                f'No observations found matching "{multiline_query}". '
+                "Try a different search query."
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": no_match_text}]}
+            tl_no_match = tool.execute(action="timeline", project="alpha", query=multiline_query)
+            self.assertEqual(tl_no_match[0]["observation_ids"], [])
+            self.assertEqual(tl_no_match[0]["text"], no_match_text)
+
+            matched_text = (
+                f'# Timeline for query: "{multiline_query}"\n'
+                "**Anchor:** Observation #17 - Fix parser\n"
+                "**Window:** 5 records before -> 5 records after | **Items:** 2\n\n"
+                "### 2026-12-28\n\n"
+                "**octotools/tools/claude_mem/tool.py**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": matched_text}]}
+            tl_with_match = tool.execute(action="timeline", project="alpha", query=multiline_query)
+            self.assertEqual(tl_with_match[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_with_match[0]["text"], matched_text)
+
+            # Direct parser check without query= (including internal quotes)
+            self.assertEqual(
+                _parse_timeline_ids('Timeline for query: "Review PRs:\n- #79 Fix parser"\nNo matches found.'),
+                [],
+            )
+            self.assertEqual(
+                _parse_timeline_ids('Timeline for query: "Review "PRs":\n- #79 Fix parser"\nNo matches found.'),
+                [],
+            )
+            self.assertEqual(
+                _parse_timeline_ids(
+                    'Timeline for query: "Review PRs:\n- #79 Fix parser"\n'
+                    "| ID | Time | T | Title | Tokens |\n"
+                    "|----|------|---|-------|--------|\n"
+                    "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                    "| #23 | 10:05 | 🔵 | Change job | ~30 |"
+                ),
+                [17, 23],
+            )
+
     def test_gzip_content_length_and_zip_bomb_cap(self):
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
@@ -802,6 +852,102 @@ class ClaudeMemToolTests(unittest.TestCase):
             state.raw_handlers["/api/search"] = _send_gzip_bomb
             bomb_res = tool.execute(action="search", project="alpha", query="auth")
             self.assertIn("1 MiB", bomb_res[0]["error"])
+
+            # 5. Multi-member gzip splitting JSON across two consecutive gzip members succeeds
+            mid_json = len(raw_json) // 2
+            multi_gz = gzip.compress(raw_json[:mid_json]) + gzip.compress(raw_json[mid_json:])
+
+            def _send_multi_gzip(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Content-Length", str(len(multi_gz)))
+                handler.end_headers()
+                handler.wfile.write(multi_gz)
+
+            state.raw_handlers["/api/search"] = _send_multi_gzip
+            multi_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertNotIn("error", multi_res[0])
+            self.assertEqual([o["id"] for o in multi_res[0]["observations"]], [17, 23])
+
+            # 6. Multi-member gzip enforcing ONE shared 1 MiB decoded cap across members
+            #    Member 1 = complete JSON padded with spaces to 1,048,576 bytes; Member 2 = 1 space (total 1,048,577)
+            pad_len = 1_048_576 - len(raw_json)
+            self.assertGreater(pad_len, 0)
+            m1_exact_1mib = gzip.compress(raw_json + (b" " * pad_len))
+            m2_one_byte = gzip.compress(b" ")
+            over_cap_multi_gz = m1_exact_1mib + m2_one_byte
+
+            def _send_over_cap_multi_gzip(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Content-Length", str(len(over_cap_multi_gz)))
+                handler.end_headers()
+                handler.wfile.write(over_cap_multi_gz)
+
+            state.raw_handlers["/api/search"] = _send_over_cap_multi_gzip
+            over_cap_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertIn("1 MiB", over_cap_res[0]["error"])
+
+            # 7. Multi-member gzip with trailing non-gzip garbage fails closed
+            bad_tail_gz = gzip.compress(raw_json) + b"NOTGZIP"
+
+            def _send_bad_tail_gz(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Content-Length", str(len(bad_tail_gz)))
+                handler.end_headers()
+                handler.wfile.write(bad_tail_gz)
+
+            state.raw_handlers["/api/search"] = _send_bad_tail_gz
+            bad_tail_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertIn("error", bad_tail_res[0])
+
+            # 8. Deflate valid vs missing 4-byte checksum (truncated end-of-stream) vs trailing garbage
+            deflate_valid = zlib.compress(raw_json)
+            deflate_no_checksum = deflate_valid[:-4]
+
+            def _send_deflate_valid(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "deflate")
+                handler.send_header("Content-Length", str(len(deflate_valid)))
+                handler.end_headers()
+                handler.wfile.write(deflate_valid)
+
+            state.raw_handlers["/api/search"] = _send_deflate_valid
+            def_ok = tool.execute(action="search", project="alpha", query="auth")
+            self.assertNotIn("error", def_ok[0])
+            self.assertEqual([o["id"] for o in def_ok[0]["observations"]], [17, 23])
+
+            def _send_deflate_no_checksum(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "deflate")
+                handler.send_header("Content-Length", str(len(deflate_no_checksum)))
+                handler.end_headers()
+                handler.wfile.write(deflate_no_checksum)
+
+            state.raw_handlers["/api/search"] = _send_deflate_no_checksum
+            def_trunc = tool.execute(action="search", project="alpha", query="auth")
+            self.assertTrue(def_trunc[0].get("offline"))
+            self.assertIn("error", def_trunc[0])
+
+            deflate_trailing = deflate_valid + b"extra"
+
+            def _send_deflate_trailing(handler: BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Encoding", "deflate")
+                handler.send_header("Content-Length", str(len(deflate_trailing)))
+                handler.end_headers()
+                handler.wfile.write(deflate_trailing)
+
+            state.raw_handlers["/api/search"] = _send_deflate_trailing
+            def_trail_res = tool.execute(action="search", project="alpha", query="auth")
+            self.assertIn("error", def_trail_res[0])
 
     def test_r2_transport_health_and_id_hardening(self):
         with start_loopback_worker() as (base_url, state):
