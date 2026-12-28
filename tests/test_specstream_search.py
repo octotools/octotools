@@ -1,7 +1,12 @@
+import json
 import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import requests
+
+from octotools.models.executor import Executor
 from octotools.models.initializer import Initializer
 from octotools.tools.specstream_search.tool import SpecStream_Search_Tool
 
@@ -28,6 +33,64 @@ class SpecStreamSearchTests(unittest.TestCase):
             result = tool.execute(query="python")
         get.assert_not_called()
         self.assertIn("SPECSTREAM_API_KEY", result[0]["error"])
+
+    def test_malformed_keys_are_rejected_before_request(self):
+        for key in ("<your-specstream-api-key>", "bad key", "secret\r\nvalue", "kéy"):
+            with self.subTest(key=key), patch.dict(os.environ, {"SPECSTREAM_API_KEY": key}):
+                with patch("requests.get") as get:
+                    result = SpecStream_Search_Tool().execute(query="python")
+                get.assert_not_called()
+                self.assertIn("SPECSTREAM_API_KEY", result[0]["error"])
+                self.assertNotIn(key, result[0]["error"])
+
+    def test_errors_do_not_echo_credentials(self):
+        secret = self.tool.api_key
+        for source, failure in (
+            ("exception", requests.exceptions.InvalidHeader(f"Invalid header: Bearer {secret}")),
+            ("message", fake_response(401, {"error": {"message": f"Invalid key: {secret}"}})),
+            ("reason", fake_response(503, reason=secret)),
+        ):
+            with self.subTest(source=source), patch("requests.get", side_effect=[failure]) as get:
+                result = self.tool.execute(query="python")
+                get.assert_called_once()
+                self.assertIn("error", result[0])
+                self.assertNotIn(secret, result[0]["error"])
+
+    def test_invalid_arguments_do_not_call_provider(self):
+        for arguments in (
+            {"query": None},
+            {"query": "  "},
+            {"query": "python", "num_results": True},
+            {"query": "python", "num_results": 1.5},
+            {"query": "python", "num_results": "invalid"},
+        ):
+            with self.subTest(arguments=arguments), patch("requests.get") as get:
+                result = self.tool.execute(**arguments)
+                get.assert_not_called()
+                self.assertIn("error", result[0])
+
+    def test_executor_preserves_results_around_null_count(self):
+        name = "SpecStream_Search_Tool"
+        selected = Initializer(enabled_tools=[name], model_string="gpt-4o")
+        executor = Executor("gpt-4o", available_tools=selected.available_tools)
+        calls = [
+            {"query": "first"},
+            {"query": "invalid", "num_results": None},
+            {"query": "last"},
+        ]
+        responses = [
+            fake_response(payload={"data": {"sources": [{"url": url}]}})
+            for url in ("https://first.example", "https://last.example")
+        ]
+        with tempfile.TemporaryDirectory() as cache, patch("requests.get", side_effect=responses) as get:
+            executor.set_query_cache_dir(cache)
+            results = executor.execute_tool_command(name, json.dumps(calls))
+        sent = [call.kwargs["params"]["q"] for call in get.call_args_list]
+        self.assertEqual(sent, ["first", "last"])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0][0]["link"], "https://first.example")
+        self.assertIn("num_results", results[1][0]["error"])
+        self.assertEqual(results[2][0]["link"], "https://last.example")
 
     def test_sends_query_and_bearer_key(self):
         with patch("requests.get", return_value=fake_response(payload={"ok": True, "data": {"sources": []}})) as get:

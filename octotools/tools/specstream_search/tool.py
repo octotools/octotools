@@ -49,20 +49,33 @@ class SpecStream_Search_Tool(BaseTool):
         """
         if not self.api_key:
             return [{"error": "SpecStream API key is not set. Please set the SPECSTREAM_API_KEY environment variable."}]
+        if (
+            (self.api_key.startswith("<") and self.api_key.endswith(">"))
+            or any(not 33 <= ord(char) <= 126 for char in self.api_key)
+        ):
+            return [{"error": "Set a valid SPECSTREAM_API_KEY environment variable."}]
+        if not isinstance(query, str) or not query.strip():
+            return [{"error": "query must be a nonempty string."}]
+        if type(num_results) is not int:
+            return [{"error": "num_results must be an integer."}]
 
-        num_results = max(1, min(int(num_results), 20))
+        num_results = max(1, min(num_results, 20))
         params = {"q": query, "num": num_results, "speed": "fast"}
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         try:
             response = requests.get(self.base_url, params=params, headers=headers, timeout=30)
-            data = response.json()
             if response.status_code != 200:
-                error = data.get("error") if isinstance(data, dict) else None
-                detail = error.get("message") if isinstance(error, dict) else error
-                return [{"error": f"SpecStream API error (HTTP {response.status_code}): {detail or response.reason}"}]
+                # Provider messages and request exceptions can contain the bearer key.
+                guidance = {
+                    401: ": Check your SpecStream API key",
+                    402: ": Out of credit",
+                    429: ": Rate limit exceeded",
+                }.get(response.status_code, "")
+                return [{"error": f"SpecStream API error (HTTP {response.status_code}){guidance}"}]
 
             # Results are inside "data", not at the top level.
+            data = response.json()
             sources = (data.get("data") or {}).get("sources") or []
             output = []
             for item in sources:
@@ -85,8 +98,8 @@ class SpecStream_Search_Tool(BaseTool):
                 return [{"error": "No results found."}]
             return output
 
-        except Exception as e:
-            return [{"error": f"An error occurred: {str(e)}"}]
+        except Exception:
+            return [{"error": "SpecStream search failed or returned invalid data."}]
 
     def get_metadata(self):
         """
