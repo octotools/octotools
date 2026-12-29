@@ -113,6 +113,7 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 | TrustedRouter | Any TrustedRouter chat model that takes images, via `trustedrouter/provider/model-name` (e.g., `trustedrouter/google/gemini-3.8-flash`). | Any TrustedRouter chat model (e.g., `trustedrouter/deepseek/deepseek-v4-flash`). | [TrustedRouter Models](https://trustedrouter.com/models?utm_source=octotools) |
 | Infer | Infer routes that take images via `infer/<model>:<route>`: check that the route's `runtime.vision` is `true` in the [public catalog](https://infer.flow7.org/api/public/catalog) (e.g., `infer/grok-4.7:official`). | Any Infer chat model via `infer/<model>:<route>`, where the route is `low-cost`, `balanced`, `stable` or `official` (e.g., `infer/grok-4.7:low-cost`). | [Infer Models](https://infer.flow7.org/models) |
 | Xindu | Use an image-capable model with the `xindu/` prefix. | `xindu/gpt-6.3-astra`, `xindu/claude-opus-5-6` | [Get an API key](https://xindu.xyz) |
+| Voight | Any Voight model that takes images, via `voight/provider/model-name` (e.g., `voight/qwen/qwen4-35b-a3b`). | Any Voight chat model (e.g., `voight/qwen/qwen3.8-27b`). | [Voight Models](https://voight.xyz/models) |
 | Ollama | Any model supported by Ollama, such as `DeepSeek-R1`, `Qwen 3`, `Llama 3.3`, `Gemma 3`, and other models. | Any model supported by Ollama, such as `Qwen 2.5‑VL`. | [Ollama Models](https://ollama.ai/library) |
 
 
@@ -121,6 +122,8 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 > For Infer, use its model ids as written, for example `infer/grok-4.7:low-cost`, and set `INFER_API_KEY` (optional `INFER_API_BASE`).
 
 > For Xindu, set `XINDU_API_KEY` and pass `xindu/<model-id>` as the engine name. To see the models available to your key, call `GET https://xindu.xyz/v1/models` with Bearer authentication. The engine uses the Responses API for `gpt-6.3-astra` and Chat Completions for other IDs.
+>
+> For Voight, set `VOIGHT_API_KEY` (optional `VOIGHT_API_BASE`) and use the prefix `voight/`, for example, `voight/qwen/qwen3.8-27b`. The model list is public at `https://gateway.voight.xyz/v1/models`.
 
 ## Installation
 
@@ -156,6 +159,8 @@ INFER_API_KEY=<your-api-key-here> # If you want to use Infer LLMs
 INFER_API_BASE=https://infer.flow7.org/v1 # Optional custom Infer base URL
 XINDU_API_KEY=<your-api-key-here> # If you want to use Xindu models
 XINDU_API_BASE=https://xindu.xyz/v1 # Optional custom Xindu base URL
+VOIGHT_API_KEY=<your-api-key-here> # If you want to use Voight models
+VOIGHT_API_BASE=https://gateway.voight.xyz/v1 # Optional custom Voight base URL
 ANTHROPIC_API_KEY=<your-api-key-here> # If you want to use Anthropic LLM
 TOGETHER_API_KEY=<your-api-key-here> # If you want to use TogetherAI LLM
 DEEPSEEK_API_KEY=<your-api-key-here> # If you want to use DeepSeek LLM
