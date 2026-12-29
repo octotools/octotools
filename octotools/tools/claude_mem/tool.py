@@ -327,12 +327,23 @@ def _parse_semantic_index_ids(text: str) -> list[int]:
     return ids
 
 
+_KEYWORD_FALLBACK_NOTICE_RE = re.compile(
+    r"^(?:[ \t]*This search used keyword matching\.[^\n]*\n+)",
+    re.IGNORECASE,
+)
+
+
 def _mask_timeline_query_echo(text: str, query: str | None) -> str:
     """Replace an exact echoed timeline query string in the response preamble only."""
     if not text or not isinstance(query, str) or not query:
         return text
     stripped_lead = text.lstrip()
     lead_ws = text[: len(text) - len(stripped_lead)]
+    notice = ""
+    notice_match = _KEYWORD_FALLBACK_NOTICE_RE.match(stripped_lead)
+    if notice_match is not None:
+        notice = notice_match.group(0)
+        stripped_lead = stripped_lead[len(notice) :]
     for heading_prefix in ("", "# ", "## ", "### "):
         for prefix in (
             "Timeline for query: ",
@@ -341,19 +352,26 @@ def _mask_timeline_query_echo(text: str, query: str | None) -> str:
         ):
             needle = f'{heading_prefix}{prefix}"{query}"'
             if stripped_lead.startswith(needle):
-                return f'{lead_ws}{heading_prefix}{prefix}""{stripped_lead[len(needle):]}'
+                return f'{lead_ws}{notice}{heading_prefix}{prefix}""{stripped_lead[len(needle):]}'
     return text
 
 
 def _is_prompt_section_break_heading(stripped: str) -> bool:
-    """Return True for worker section headings that can sit between a blank line and an observation table."""
+    """Return True for worker section headings that can sit after a blank line before a file heading."""
     if stripped.startswith("### "):
-        return True
-    if stripped.startswith("**") and stripped.endswith("**") and len(stripped) > 4:
         return True
     if stripped.startswith("**🎯 #S"):
         return True
     return False
+
+
+def _is_worker_file_heading(stripped: str) -> bool:
+    """Return True for the worker's `**<file>**` heading that precedes every post-prompt observation table."""
+    if not (stripped.startswith("**") and stripped.endswith("**") and len(stripped) > 4):
+        return False
+    if stripped.startswith("**Anchor:") or stripped.startswith("**Window:") or stripped.startswith("**🎯 #S"):
+        return False
+    return True
 
 
 def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
@@ -363,6 +381,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
     in_preamble = True
     in_user_prompt = False
     saw_prompt_break = False
+    saw_file_heading = False
     in_query_echo = False
     query_echo_quotes = 0
     pending_obs_header: tuple[int, int] | None = None
@@ -400,30 +419,44 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
             in_preamble = False
             in_user_prompt = True
             saw_prompt_break = False
+            saw_file_heading = False
             pending_obs_header = None
             table_id_col = None
             continue
         if in_user_prompt:
             if not stripped:
                 saw_prompt_break = True
+                saw_file_heading = False
                 pending_obs_header = None
                 continue
-            if saw_prompt_break:
-                if pending_obs_header is not None:
-                    id_col, expected_cols = pending_obs_header
-                    if _is_matching_table_separator(stripped, expected_cols):
-                        in_user_prompt = False
-                        saw_prompt_break = False
-                        table_id_col = id_col
-                        pending_obs_header = None
-                        continue
+            if pending_obs_header is not None:
+                id_col, expected_cols = pending_obs_header
+                if _is_matching_table_separator(stripped, expected_cols):
+                    in_user_prompt = False
+                    saw_prompt_break = False
+                    saw_file_heading = False
+                    table_id_col = id_col
                     pending_obs_header = None
+                    continue
+                pending_obs_header = None
+                saw_prompt_break = False
+                saw_file_heading = False
+                continue
+            if saw_file_heading:
                 full_header = _is_full_worker_obs_table_header(stripped)
                 if full_header is not None:
                     pending_obs_header = full_header
                     continue
-                if not _is_prompt_section_break_heading(stripped):
-                    saw_prompt_break = False
+                saw_file_heading = False
+                saw_prompt_break = False
+                continue
+            if saw_prompt_break:
+                if _is_worker_file_heading(stripped):
+                    saw_file_heading = True
+                    continue
+                if _is_prompt_section_break_heading(stripped):
+                    continue
+                saw_prompt_break = False
             continue
 
         if in_preamble:
@@ -482,7 +515,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
             continue
 
         table_id_col = None
-        if _is_prompt_section_break_heading(stripped):
+        if _is_prompt_section_break_heading(stripped) or _is_worker_file_heading(stripped):
             in_preamble = False
             continue
         line_match = _TIMELINE_LINE_ID_RE.match(line)

@@ -589,6 +589,7 @@ class ClaudeMemToolTests(unittest.TestCase):
                         "text": (
                             "**💬 User Prompt #1** (2026-12-28 09:50)\n"
                             "> Investigate PR #79\n\n"
+                            "**octotools/tools/claude_mem/tool.py**\n"
                             "| ID | Time | T | Title | Tokens |\n"
                             "|----|------|---|-------|--------|\n"
                             "| #201 | 09:55 | 🟣 | Fix PR #79 | ~40 |\n"
@@ -631,6 +632,7 @@ class ClaudeMemToolTests(unittest.TestCase):
                             "Investigate these issues:\n"
                             "- #79\n"
                             "- #88\n\n"
+                            "**octotools/tools/claude_mem/tool.py**\n"
                             "| ID | Time | T | Title | Tokens |\n"
                             "|----|------|---|-------|--------|\n"
                             "| #17 | 10:00 | 🟣 | #79 | ~20 |\n"
@@ -810,6 +812,69 @@ class ClaudeMemToolTests(unittest.TestCase):
             tl_pasted_table = tool.execute(action="timeline", project="alpha", anchor=17)
             self.assertEqual(tl_pasted_table[0]["observation_ids"], [17, 23])
             self.assertEqual(tl_pasted_table[0]["text"], pasted_full_table_in_prompt)
+
+            # 10. @lupantech round-9:
+            #     (a) Optional "This search used keyword matching." notice before echoed query
+            #         (no matches, no context, and matched timeline) must not leak pasted table #79
+            #         while preserving original raw text.
+            #     (b) Pasted full table inside a User Prompt separated by a blank line (no worker
+            #         `**<file>**` heading) must stay ignored until the real `**<file>**` heading.
+            table_query = (
+                "Check\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #79 | 09:45 | 🟣 | Pasted row | ~12 |"
+            )
+            kw_no_match = (
+                "This search used keyword matching.\n"
+                f'No observations found matching "{table_query}". Try a different search query.'
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": kw_no_match}]}
+            tl_kw_no_match = tool.execute(action="timeline", project="alpha", query=table_query)
+            self.assertEqual(tl_kw_no_match[0]["observation_ids"], [])
+            self.assertEqual(tl_kw_no_match[0]["text"], kw_no_match)
+
+            kw_no_ctx = (
+                "This search used keyword matching.\n"
+                f'Found observation matching "{table_query}", but no timeline context available (5 records before, 5 records after).'
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": kw_no_ctx}]}
+            tl_kw_no_ctx = tool.execute(action="timeline", project="alpha", query=table_query)
+            self.assertEqual(tl_kw_no_ctx[0]["observation_ids"], [])
+            self.assertEqual(tl_kw_no_ctx[0]["text"], kw_no_ctx)
+
+            kw_matched = (
+                "This search used keyword matching.\n"
+                f'# Timeline for query: "{table_query}"\n'
+                "**Anchor:** Observation #17 - Fix parser\n"
+                "**Window:** 5 records before -> 5 records after | **Items:** 2\n\n"
+                "**octotools/tools/claude_mem/tool.py**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": kw_matched}]}
+            tl_kw_matched = tool.execute(action="timeline", project="alpha", query=table_query)
+            self.assertEqual(tl_kw_matched[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_kw_matched[0]["text"], kw_matched)
+
+            pasted_blank_line_table_in_prompt = (
+                "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                "> Explain this:\n\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #79 | 09:45 | 🟣 | Pasted fake row after blank line | ~12 |\n\n"
+                "**octotools/tools/claude_mem/tool.py**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": pasted_blank_line_table_in_prompt}]}
+            tl_pasted_blank = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_pasted_blank[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_pasted_blank[0]["text"], pasted_blank_line_table_in_prompt)
 
     def test_gzip_content_length_and_zip_bomb_cap(self):
         with start_loopback_worker() as (base_url, state):
