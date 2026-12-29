@@ -101,11 +101,38 @@ def _is_full_worker_obs_table_header(stripped_line: str) -> tuple[int, int] | No
     return None
 
 
+_WORKER_OBS_TOKENS_CELL_RE = re.compile(
+    r"^(?:~?\d+(?:\.\d+)?[kKmM]?(?:\s*tokens?)?|[-—–])$",
+    re.IGNORECASE,
+)
+
+
 def _is_matching_table_separator(stripped_line: str, expected_cols: int) -> bool:
     if not _TABLE_SEP_RE.match(stripped_line):
         return False
     cells = [c.strip() for c in stripped_line.strip("|").split("|")]
     return len(cells) == expected_cols
+
+
+def _parse_complete_worker_obs_row(
+    stripped_line: str,
+    id_col: int,
+    expected_cols: int,
+) -> int | None:
+    """Return bounded obs ID only for a complete worker observation row including the final Tokens cell."""
+    if not (stripped_line.startswith("|") and stripped_line.endswith("|")):
+        return None
+    if _TABLE_SEP_RE.match(stripped_line):
+        return None
+    cells = [c.strip() for c in stripped_line[1:-1].split("|")]
+    if len(cells) < expected_cols or id_col >= len(cells):
+        return None
+    if not _WORKER_OBS_TOKENS_CELL_RE.match(cells[-1]):
+        return None
+    cell_match = _TABLE_CELL_ID_RE.match(cells[id_col])
+    if cell_match is None:
+        return None
+    return _bounded_obs_id(cell_match.group(1))
 
 
 def _bounded_obs_id(raw: str | int | None) -> int | None:
@@ -385,6 +412,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
     in_query_echo = False
     query_echo_quotes = 0
     pending_obs_header: tuple[int, int] | None = None
+    pending_obs_row: tuple[int, int] | None = None
     table_id_col: int | None = None
 
     parse_text = _mask_timeline_query_echo(text or "", query)
@@ -421,6 +449,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
             saw_prompt_break = False
             saw_file_heading = False
             pending_obs_header = None
+            pending_obs_row = None
             table_id_col = None
             continue
         if in_user_prompt:
@@ -428,15 +457,30 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
                 saw_prompt_break = True
                 saw_file_heading = False
                 pending_obs_header = None
+                pending_obs_row = None
+                continue
+            if pending_obs_row is not None:
+                id_col, expected_cols = pending_obs_row
+                first_obs_id = _parse_complete_worker_obs_row(stripped, id_col, expected_cols)
+                if first_obs_id is not None:
+                    in_user_prompt = False
+                    saw_prompt_break = False
+                    saw_file_heading = False
+                    pending_obs_row = None
+                    table_id_col = id_col
+                    if first_obs_id not in seen:
+                        seen.add(first_obs_id)
+                        ids.append(first_obs_id)
+                    continue
+                pending_obs_row = None
+                saw_prompt_break = False
+                saw_file_heading = False
                 continue
             if pending_obs_header is not None:
                 id_col, expected_cols = pending_obs_header
                 if _is_matching_table_separator(stripped, expected_cols):
-                    in_user_prompt = False
-                    saw_prompt_break = False
-                    saw_file_heading = False
-                    table_id_col = id_col
                     pending_obs_header = None
+                    pending_obs_row = (id_col, expected_cols)
                     continue
                 pending_obs_header = None
                 saw_prompt_break = False

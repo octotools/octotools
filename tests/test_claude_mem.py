@@ -876,6 +876,48 @@ class ClaudeMemToolTests(unittest.TestCase):
             self.assertEqual(tl_pasted_blank[0]["observation_ids"], [17, 23])
             self.assertEqual(tl_pasted_blank[0]["text"], pasted_blank_line_table_in_prompt)
 
+            pasted_clipped_file_heading_table = (
+                "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                "> Check\n\n"
+                "**General**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #79 | 9:0...\n\n"
+                "**General**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Fix parser | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": pasted_clipped_file_heading_table}]}
+            tl_clipped_anchor = tool.execute(action="timeline", project="alpha", anchor=17)
+            self.assertEqual(tl_clipped_anchor[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_clipped_anchor[0]["text"], pasted_clipped_file_heading_table)
+            tl_clipped_query = tool.execute(action="timeline", project="alpha", query="parser")
+            self.assertEqual(tl_clipped_query[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_clipped_query[0]["text"], pasted_clipped_file_heading_table)
+
+            state.requests.clear()
+            state.search_response = {
+                "observations": [
+                    {"id": 17, "project": "alpha", "title": "Fix parser"},
+                    {"id": 23, "project": "alpha", "title": "Change job"},
+                ],
+                "sessions": [],
+                "prompts": [],
+                "totalResults": 2,
+            }
+            state.batch_response = {
+                "observations": [
+                    {"id": 17, "project": "alpha", "title": "Fix parser"},
+                    {"id": 23, "project": "alpha", "title": "Change job"},
+                ]
+            }
+            rec_clipped = tool.execute(action="recall", project="alpha", query="parser", limit=5)
+            self.assertEqual([o["id"] for o in rec_clipped[0]["observations"]], [17, 23])
+            batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
+            self.assertEqual(batch_reqs[0]["body"]["ids"], [17, 23])
+
     def test_gzip_content_length_and_zip_bomb_cap(self):
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
