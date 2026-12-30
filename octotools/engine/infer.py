@@ -30,8 +30,10 @@ class ChatInfer(ChatTrustedRouter):
         use_cache: bool = False,
         **kwargs,
     ):
-        api_key = os.getenv("INFER_API_KEY")
-        if api_key is None:
+        # A blank or whitespace-only key is refused here rather than failing
+        # later as a connection error on the first request.
+        api_key = (os.getenv("INFER_API_KEY") or "").strip()
+        if not api_key:
             raise ValueError(
                 "Please set the INFER_API_KEY environment variable to use "
                 "Infer models."
