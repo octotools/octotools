@@ -9,25 +9,23 @@ from pydantic import BaseModel
 
 from octotools.models import formatters
 
-from .base import CachedEngine, EngineLM
-from .martllm import ChatMartLLM
+from .base import CachedEngine
+from .gateway import ChatGateway, _one_per_name
 
 
 AIGROW_BASE_URL = "https://aigrow.gg/v1"
 
 
-class ChatAigrow(EngineLM, CachedEngine):
+class ChatAigrow(ChatGateway):
     """AIGROW, an OpenAI-compatible gateway.
 
     Model strings use the ``aigrow/`` prefix, e.g. ``aigrow/claude-haiku-5.5``.
     """
 
-    DEFAULT_SYSTEM_PROMPT = "You are a helpful, creative, and smart assistant."
-
     def __init__(
         self,
         model_string: str,
-        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        system_prompt: str = ChatGateway.DEFAULT_SYSTEM_PROMPT,
         is_multimodal: bool = False,
         use_cache: bool = False,
         **kwargs,
@@ -39,6 +37,7 @@ class ChatAigrow(EngineLM, CachedEngine):
             )
 
         self.model_string = model_string.removeprefix("aigrow/")
+        self.base_url = AIGROW_BASE_URL
         self.system_prompt = system_prompt
         self.is_multimodal = is_multimodal
         self.use_cache = use_cache
@@ -46,20 +45,20 @@ class ChatAigrow(EngineLM, CachedEngine):
         if self.use_cache:
             root = platformdirs.user_cache_dir("octotools")
             cache_model_string = self.model_string.replace("/", "_")
-            super().__init__(
+            CachedEngine.__init__(
+                self,
                 cache_path=os.path.join(root, f"cache_aigrow_{cache_model_string}.db")
             )
 
         # No SDK retries: a generation request is sent once.
-        self.client = OpenAI(
-            api_key=api_key, base_url=AIGROW_BASE_URL, max_retries=0, **kwargs
+        client = OpenAI(
+            api_key=api_key,
+            base_url=self.base_url,
+            max_retries=0,
+            default_headers=_one_per_name(kwargs.pop("default_headers", None)),
+            **kwargs,
         )
-        # As in ChatMartLLM: OPENAI_ORG_ID and OPENAI_PROJECT_ID belong to an
-        # OpenAI account, so they are sent only when passed explicitly.
-        if kwargs.get("organization") is None:
-            self.client.organization = None
-        if kwargs.get("project") is None:
-            self.client.project = None
+        self._set_client(client, kwargs)
 
     def generate(
         self,
@@ -92,10 +91,23 @@ class ChatAigrow(EngineLM, CachedEngine):
         if typed:
             content = self._ask_for_json(content, response_format)
 
+        sys_prompt = system_prompt or self.system_prompt
+        if kwargs.get("extra_headers"):
+            kwargs["extra_headers"] = _one_per_name(
+                kwargs["extra_headers"], names=self.client.default_headers
+            )
+        if self.use_cache:
+            cache_key = self._cache_key(
+                sys_prompt, content, temperature, max_tokens, top_p, response_format, kwargs
+            )
+            cached = self._check_cache(cache_key)
+            if cached is not None:
+                return self._validated(cached, response_format) if typed else cached
+
         params = {
             "model": self.model_string,
             "messages": [
-                {"role": "system", "content": system_prompt or self.system_prompt},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": content},
             ],
             "max_tokens": max_tokens,
@@ -105,13 +117,6 @@ class ChatAigrow(EngineLM, CachedEngine):
             params["temperature"] = temperature
         if top_p is not None:
             params["top_p"] = top_p
-
-        # Hashed, so no prompt, header or other parameter is written to the disk.
-        cache_key = self._hash_prompt(json.dumps(params, sort_keys=True, default=str))
-        if self.use_cache:
-            cached = self._check_cache(cache_key)
-            if cached is not None:
-                return self._validated(cached, response_format) if typed else cached
 
         response = self.client.chat.completions.create(**params)
         text = self._complete_text(response)
@@ -139,7 +144,7 @@ class ChatAigrow(EngineLM, CachedEngine):
         return [*content, {"type": "text", "text": instruction}]
 
     def _validated(self, text, response_format):
-        parsed = ChatMartLLM._parse_json_text(text, response_format)
+        parsed = self._parse_json_text(text, response_format)
         if parsed is None:
             raise RuntimeError(
                 f"The reply of {self.model_string} is not a valid {response_format.__name__}."

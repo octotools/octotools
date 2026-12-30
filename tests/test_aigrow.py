@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -72,13 +73,17 @@ class FakeServer:
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         })
 
-    def engine(self, model_string=MODEL, **kwargs):
-        with patch.dict(os.environ, {"AIGROW_API_KEY": "test-key"}):
-            return ChatAigrow(
-                model_string=model_string,
-                http_client=httpx.Client(transport=httpx.MockTransport(self)),
-                **kwargs,
-            )
+    def engine(self, model_string=MODEL, api_key="test-key", **kwargs):
+        # Stub the SDK's transport so normal cache tests use the default client path.
+        def sdk(**options):
+            if options.get("http_client") is None:
+                options["http_client"] = httpx.Client(transport=httpx.MockTransport(self))
+            return openai.OpenAI(**options)
+
+        with patch.dict(os.environ, {"AIGROW_API_KEY": api_key}), patch(
+            "octotools.engine.aigrow.OpenAI", sdk
+        ):
+            return ChatAigrow(model_string=model_string, **kwargs)
 
 
 class Answer(BaseModel):
@@ -218,12 +223,75 @@ class AigrowEngineTests(unittest.TestCase):
             self.assertEqual(len(server.requests), len(calls))
             engine.cache.close()
 
-    def test_cache_file_holds_no_request_text(self):
+    def test_cache_is_shared_only_within_the_same_account_and_route(self):
+        settings = {
+            "API key": lambda value: {"api_key": value},
+            "organization": lambda value: {"organization": value},
+            "project": lambda value: {"project": value},
+            "header": lambda value: {"default_headers": {"X-Route": value}},
+            "query": lambda value: {"default_query": {"route": value}},
+        }
+        for name, options in settings.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as root, patch(
+                "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
+            ):
+                server = FakeServer()
+                for account in "ABAB":
+                    server.override = reply(account)
+                    engine = server.engine(use_cache=True, **options("secret-" + account))
+                    with closing(engine.cache), closing(engine.client):
+                        self.assertEqual(engine.generate("same question"), account)
+                self.assertEqual(len(server.requests), 2)
+
+    def test_cache_tracks_key_changes_after_construction(self):
         with tempfile.TemporaryDirectory() as root, patch(
             "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
         ):
             server = FakeServer()
             engine = server.engine(use_cache=True)
+            with closing(engine.cache), closing(engine.client):
+                self.assertEqual(engine.generate("hi"), "Paris")
+                engine.client.api_key = "another-key"
+                server.override = reply("London")
+                self.assertEqual(engine.generate("hi"), "London")
+                engine.client.api_key = "test-key"
+                self.assertEqual(engine.generate("hi"), "Paris")
+            self.assertEqual(len(server.requests), 2)
+
+    def test_custom_http_client_neither_reads_nor_writes_the_shared_cache(self):
+        with tempfile.TemporaryDirectory() as root, patch(
+            "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
+        ):
+            server = FakeServer()
+            engine = server.engine(use_cache=True)
+            with closing(engine.cache), closing(engine.client):
+                self.assertEqual(engine.generate("hi"), "Paris")
+            with httpx.Client(transport=httpx.MockTransport(server)) as client:
+                engine = server.engine(use_cache=True, http_client=client)
+                with closing(engine.cache):
+                    server.override = reply("Tokyo")
+                    self.assertEqual(engine.generate("hi"), "Tokyo")
+                    engine.generate("new question")
+                    self.assertEqual(len(engine.cache), 1)
+            self.assertEqual(len(server.requests), 3)
+
+    def test_per_call_header_overrides_the_default_regardless_of_case(self):
+        server = FakeServer()
+        engine = server.engine(default_headers={"X-Route": "first"})
+        with closing(engine.client):
+            engine.generate("hi", extra_headers={"x-route": "second"})
+        self.assertEqual(server.requests[0].headers.get_list("X-Route"), ["second"])
+
+    def test_cache_file_holds_no_request_text(self):
+        with tempfile.TemporaryDirectory() as root, patch(
+            "octotools.engine.aigrow.platformdirs.user_cache_dir", return_value=root
+        ):
+            server = FakeServer()
+            engine = server.engine(
+                use_cache=True, api_key="secret-key", organization="secret-org",
+                project="secret-project", default_headers={"X-Route": "secret-header"},
+                default_query={"route": "secret-query"},
+            )
             for _ in range(2):
                 for token in ("token-one", "token-two"):
                     engine.generate("a private question", extra_headers={"X-Token": token})
@@ -231,7 +299,9 @@ class AigrowEngineTests(unittest.TestCase):
             engine.cache.close()
             stored = b"".join(path.read_bytes() for path in Path(root).rglob("*") if path.is_file())
             self.assertTrue(b"Paris" in stored)
-            for text in (b"token-one", b"token-two", b"X-Token", b"a private question"):
+            for text in (
+                b"secret-", b"X-Route", b"token-one", b"token-two", b"X-Token", b"a private question"
+            ):
                 self.assertFalse(text in stored, text)
 
     def test_images_keep_their_bytes_and_media_type(self):
