@@ -918,6 +918,44 @@ class ClaudeMemToolTests(unittest.TestCase):
             batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
             self.assertEqual(batch_reqs[0]["body"]["ids"], [17, 23])
 
+            # Case 1: form feed (\f) inside first observation title after a User Prompt must not split the row
+            form_feed_timeline = (
+                "**💬 User Prompt #1** (2026-12-28 09:50)\n"
+                "> Check parser\n\n"
+                "**General**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Parser release checklist\fCheck the next page | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": form_feed_timeline}]}
+            tl_ff = tool.execute(action="timeline", project="alpha", anchor=17, depth_before=1, depth_after=1)
+            self.assertEqual(tl_ff[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_ff[0]["text"], form_feed_timeline)
+
+            # Case 2: multiline **Anchor:** description containing `- #79 Fix parser` before **Window:**
+            multiline_anchor_timeline = (
+                '# Timeline for query: "Parser release checklist"\n'
+                "**Anchor:** Observation #17 - Parser release checklist\n"
+                "- #79 Fix parser\n"
+                "**Window:** 0 records before -> 1 records after | **Items:** 2\n\n"
+                "**General**\n"
+                "| ID | Time | T | Title | Tokens |\n"
+                "|----|------|---|-------|--------|\n"
+                "| #17 | 10:00 | 🟣 | Parser release checklist | ~42 |\n"
+                "| #23 | 10:05 | 🔵 | Change job | ~30 |\n"
+            )
+            state.timeline_response = {"content": [{"type": "text", "text": multiline_anchor_timeline}]}
+            tl_ma = tool.execute(
+                action="timeline",
+                project="alpha",
+                query="Parser release checklist",
+                depth_before=0,
+                depth_after=1,
+            )
+            self.assertEqual(tl_ma[0]["observation_ids"], [17, 23])
+            self.assertEqual(tl_ma[0]["text"], multiline_anchor_timeline)
+
     def test_gzip_content_length_and_zip_bomb_cap(self):
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")

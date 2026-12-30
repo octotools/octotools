@@ -63,6 +63,7 @@ _TIMELINE_LINE_ID_RE = re.compile(
     r"|\bObservation\s+#(\d{1,20})\b"
     r"|#(\d{1,20})\s+\S)"
 )
+_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 _TABLE_CELL_ID_RE = re.compile(r"^(?:\*\*|\[)?#(\d{1,20})(?:\*\*|\])?$")
 _TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
 _WORKER_TABLE_META_COLS = frozenset(
@@ -331,7 +332,7 @@ def _parse_semantic_index_ids(text: str) -> list[int]:
     """Extract only the leading observation ID from semantic index entries."""
     seen: set[int] = set()
     ids: list[int] = []
-    for line in (text or "").splitlines():
+    for line in _CRLF_SPLIT_RE.split(text or ""):
         if _USER_PROMPT_HEADING_RE.match(line):
             continue
         stripped = line.strip()
@@ -406,6 +407,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
     seen: set[int] = set()
     ids: list[int] = []
     in_preamble = True
+    in_anchor_header = False
     in_user_prompt = False
     saw_prompt_break = False
     saw_file_heading = False
@@ -416,7 +418,7 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
     table_id_col: int | None = None
 
     parse_text = _mask_timeline_query_echo(text or "", query)
-    for line in parse_text.splitlines():
+    for line in _CRLF_SPLIT_RE.split(parse_text):
         stripped = line.strip()
         if in_query_echo:
             if pending_obs_header is not None:
@@ -439,8 +441,20 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
             if stripped.endswith('"') and query_echo_quotes % 2 == 0:
                 in_query_echo = False
                 continue
-            if stripped.startswith("**Anchor:** Observation #") or stripped.startswith("**Window:** "):
+            if stripped.startswith("**Anchor:**"):
                 in_query_echo = False
+                in_anchor_header = True
+                continue
+            if stripped.startswith("**Window:**"):
+                in_query_echo = False
+                in_preamble = False
+                continue
+            continue
+
+        if in_anchor_header:
+            if stripped.startswith("**Window:**"):
+                in_anchor_header = False
+                in_preamble = False
             continue
 
         if _USER_PROMPT_HEADING_RE.match(line):
@@ -504,6 +518,12 @@ def _parse_timeline_ids(text: str, *, query: str | None = None) -> list[int]:
             continue
 
         if in_preamble:
+            if stripped.startswith("**Anchor:**"):
+                in_anchor_header = True
+                continue
+            if stripped.startswith("**Window:**"):
+                in_preamble = False
+                continue
             echo_match = _QUERY_ECHO_OPEN_RE.match(line)
             if echo_match is not None:
                 rest = echo_match.group(1)
