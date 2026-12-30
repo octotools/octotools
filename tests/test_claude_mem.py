@@ -303,6 +303,66 @@ class ClaudeMemToolTests(unittest.TestCase):
             self.assertEqual([o["id"] for o in res_direct[0]["observations"]], [10])
             self.assertEqual(res_direct[0]["sessions"], [])
 
+    def test_semantic_index_multiline_entries(self):
+        query = "Parser release checklist"
+        header = "## Relevant Past Work (semantic match)\n\n"
+        first = (
+            "- #17 Parser release checklist\n"
+            "- #79 Fix parser — Manual memory (2026-12-24)"
+        )
+        second = "\n- #23 Change job (2026-12-24)"
+        # Claude-Mem 17.18.1 and 18.1.2 use the same entries but different footers.
+        footers = (
+            "Call get_observations with the ids above to read the full details "
+            "of any that bear on this prompt.",
+            "For relevant hits, inspect timeline around the matching IDs, "
+            "then call get_observations only for selected details.",
+        )
+        with start_loopback_worker() as (base_url, state):
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
+            for footer in footers:
+                for tail, expected in (("", [17]), (second, [17, 23])):
+                    with self.subTest(footer=footer, expected=expected):
+                        context = header + first + tail + "\n\n" + footer
+                        state.semantic_response = {
+                            "context": context,
+                            "count": len(expected),
+                        }
+                        state.requests.clear()
+                        result = tool.execute(action="search", query=query, limit=2)[0]
+                        tool.execute(action="recall", query=query, limit=2)
+                        self.assertEqual(result["context"], context)
+                        self.assertEqual(result["observation_ids"], expected)
+                        batch = state.requests[-1]
+                        self.assertEqual(batch["path"], "/api/observations/batch")
+                        self.assertEqual(batch["body"]["ids"], expected)
+
+    def test_semantic_index_boundaries(self):
+        header = "## Relevant Past Work (semantic match)\r\n\r\n"
+        cases = [
+            (
+                header + "- #17 Title\r\n| #79 | text | ()\r\n- #23 Other (2026-12-24)",
+                [17, 23],
+            ),
+            # The date in the title mimics a third entry. Only 17 is unambiguous.
+            (
+                header + "- #17 Title (2026-12-01)\n- #79 Part of title (2026-12-24)"
+                "\n- #23 Other (2026-12-24)",
+                [17],
+            ),
+            (header + "- #17 First\n- #23 Second", [17, 23]),
+            (header + "| #17 | First |\n| #23 | Second |", [17, 23]),
+        ]
+        with start_loopback_worker() as (base_url, state):
+            tool = Claude_Mem_Tool(base_url=base_url, project="alpha")
+            for context, expected in cases:
+                with self.subTest(context=context):
+                    state.semantic_response = {"context": context, "count": 2}
+                    result = tool.execute(
+                        action="search", query="Parser release checklist", limit=2
+                    )[0]
+                    self.assertEqual(result["observation_ids"], expected)
+
     def test_timeline_requires_mutually_exclusive_anchor_or_query(self):
         with start_loopback_worker() as (base_url, state):
             tool = Claude_Mem_Tool(base_url=base_url, project="alpha")

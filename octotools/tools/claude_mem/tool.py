@@ -58,6 +58,7 @@ _QUERY_ECHO_OPEN_RE = re.compile(
 _QUERY_ECHO_NO_MATCH_END_RE = re.compile(r'"\.\s*Try\s+a\s+different\s+search\s+query\.?$', re.IGNORECASE)
 _QUERY_ECHO_NO_CTX_END_RE = re.compile(r'",\s*but\s+no\s+timeline\s+context\s+available\b', re.IGNORECASE)
 _SEMANTIC_INDEX_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b")
+_SEMANTIC_ENTRY_END_RE = re.compile(r" \((?:[0-9]{4}-[0-9]{2}-[0-9]{2})?\)$")
 _TIMELINE_LINE_ID_RE = re.compile(
     r"^\s*(?:(?:[-*•]|\d+\.)\s*(?:\*\*|\[)?#(\d{1,20})\b"
     r"|\bObservation\s+#(\d{1,20})\b"
@@ -328,11 +329,29 @@ def redact_metadata(value: Any) -> tuple[Any, int]:
     return value, 0
 
 
-def _parse_semantic_index_ids(text: str) -> list[int]:
+def _parse_semantic_index_ids(text: str, *, count: int | None = None) -> list[int]:
     """Extract only the leading observation ID from semantic index entries."""
+    lines = _CRLF_SPLIT_RE.split((text or "").lstrip())
+    if lines[0].rstrip() == "## Relevant Past Work (semantic match)" and any(
+        _SEMANTIC_ENTRY_END_RE.search(line) for line in lines
+    ):
+        # The worker appends a date (or empty parentheses) after the entire
+        # title and subtitle. Either field can contain bullets or table rows.
+        entries = []
+        for i, line in enumerate(lines):
+            if line.startswith("- #") and (
+                not entries or _SEMANTIC_ENTRY_END_RE.search(lines[i - 1])
+            ):
+                entries.append(line)
+        # A title may itself end a line with a date followed by a bullet.
+        # If there are too many boundaries, only the first ID is certain.
+        if count is not None and len(entries) > count:
+            entries = entries[:1] if count > 0 else []
+        lines = entries
+
     seen: set[int] = set()
     ids: list[int] = []
-    for line in _CRLF_SPLIT_RE.split(text or ""):
+    for line in lines:
         if _USER_PROMPT_HEADING_RE.match(line):
             continue
         stripped = line.strip()
@@ -1035,7 +1054,11 @@ class Claude_Mem_Tool(BaseTool):
                 return [{"error": "Claude-Mem semantic search returned an invalid payload."}]
             context_text = sem_data.get("context") or ""
             if isinstance(context_text, str) and context_text.strip():
-                parsed_ids = _parse_semantic_index_ids(context_text)[:limit]
+                count = sem_data.get("count")
+                expected = min(count, limit) if type(count) is int else None
+                parsed_ids = _parse_semantic_index_ids(
+                    context_text, count=expected
+                )[:limit]
                 return [
                     {
                         "source": "semantic",
