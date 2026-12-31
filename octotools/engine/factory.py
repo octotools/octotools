@@ -55,6 +55,16 @@ def create_llm_engine(model_string: str, use_cache: bool = False, is_multimodal:
             **kwargs,
         )
 
+    if model_string.startswith("aiapi-network/"):
+        from .aiapi_network import ChatAIAPINetwork
+
+        return ChatAIAPINetwork(
+            model_string=model_string,
+            use_cache=use_cache,
+            is_multimodal=is_multimodal,
+            **kwargs,
+        )
+
     if model_string.startswith("xindu/"):
         from .xindu import ChatXindu
 
@@ -132,6 +142,7 @@ def create_llm_engine(model_string: str, use_cache: bool = False, is_multimodal:
             "For Infer models, use 'infer/'. For AIGROW models, use 'aigrow/'. "
             "For Xindu models, use 'xindu/'. "
             "For Voight models, use 'voight/'. "
+            "For AI API (aiapi.network) models, use 'aiapi-network/'. "
             "For VLLM models, use 'vllm-'. For LiteLLM models, use 'litellm-'. "
             "For Ollama models, use 'ollama-'. "
             "For other custom engines, you can edit the factory.py file and add its interface file. "
