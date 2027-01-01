@@ -14,9 +14,12 @@ from pydantic import BaseModel
 
 from octotools.engine.factory import create_llm_engine
 from octotools.engine.hopscotch import ChatHopscotch
+from octotools.models.formatters import NextStep
 from octotools.solver import construct_solver
 from octotools.tools.keenable_search import tool as search_tool
+from octotools.tools.relevant_patch_zoomer.tool import Relevant_Patch_Zoomer_Tool
 
+MODEL = "hopscotch/z-ai/glm-5.3"
 TOOL = "Keenable_Search_Tool"
 COMMAND = json.dumps([{"query": "capital of France", "num_results": 1}])
 
@@ -49,8 +52,9 @@ def classify(body):
 class FakeHopscotchServer:
     """httpx transport standing in for api.hopscotchlabs.ai (no network)."""
 
-    def __init__(self, reply=None):
+    def __init__(self, reply=None, status=200):
         self.requests = []
+        self.status = status
         # reply(kind) -> (finish_reason, message dict); None keeps the normal replies.
         self.reply = reply
 
@@ -60,6 +64,8 @@ class FakeHopscotchServer:
 
     def __call__(self, request):
         self.requests.append(request)
+        if self.status != 200:
+            return httpx.Response(self.status, json={"error": {"message": "request failed"}})
         body = json.loads(request.content)
         kind = classify(body)
         content = "Paris" if kind == "final" else REPLIES[kind]
@@ -75,6 +81,12 @@ class FakeHopscotchServer:
     def client(self):
         return httpx.Client(transport=httpx.MockTransport(self))
 
+    def sdk(self, **options):
+        # Mock the transport inside the SDK so the engine can exercise its normal cache.
+        if options.get("http_client") is None:
+            options["http_client"] = self.client()
+        return openai.OpenAI(**options)
+
 
 class Answer(BaseModel):
     value: str
@@ -83,18 +95,18 @@ class Answer(BaseModel):
 class HopscotchEngineTests(unittest.TestCase):
     def engine(self, server, **env):
         with patch.dict(os.environ, {"HOPSCOTCH_API_KEY": "test-key", **env}):
-            return ChatHopscotch(model_string="hopscotch/z-ai/glm-5.3", http_client=server.client())
+            return ChatHopscotch(model_string=MODEL, http_client=server.client())
 
     def test_factory_routes_hopscotch_prefix(self):
         with patch.dict(os.environ, {"HOPSCOTCH_API_KEY": "k"}):
-            engine = create_llm_engine("hopscotch/z-ai/glm-5.3", is_multimodal=False)
+            engine = create_llm_engine(MODEL, is_multimodal=False)
         self.assertIsInstance(engine, ChatHopscotch)
         self.assertEqual(engine.model_string, "z-ai/glm-5.3")
 
     def test_missing_key_raises(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
-                ChatHopscotch(model_string="hopscotch/z-ai/glm-5.3")
+                ChatHopscotch(model_string=MODEL)
 
     def test_text_request_uses_pinned_model_and_max_tokens(self):
         server = FakeHopscotchServer()
@@ -108,11 +120,12 @@ class HopscotchEngineTests(unittest.TestCase):
         self.assertEqual(body["max_tokens"], 17)
         self.assertNotIn("max_completion_tokens", body)
 
-    def test_response_format_is_not_forwarded(self):
+    def test_planner_uses_plain_text_without_a_schema(self):
         server = FakeHopscotchServer()
         engine = self.engine(server)
-        self.assertEqual(engine.generate("hi", response_format=Answer), "Paris")
+        self.assertEqual(engine.generate("hi", response_format=NextStep), "Paris")
         self.assertNotIn("response_format", server.bodies[0])
+        self.assertEqual(server.bodies[0]["messages"][-1]["content"], "hi")
 
     def test_base_url_override(self):
         server = FakeHopscotchServer()
@@ -163,16 +176,126 @@ def reply_with(finish_reason, **message):
 
 
 class HopscotchReplyCheckTests(unittest.TestCase):
-    def engine(self, server, use_cache=False, cache_dir=None):
-        env = {"HOPSCOTCH_API_KEY": "test-key"}
-        with patch.dict(os.environ, env), patch(
-            "octotools.engine.hopscotch.platformdirs.user_cache_dir", return_value=cache_dir
-        ):
-            return ChatHopscotch(
-                model_string="hopscotch/z-ai/glm-5.3",
-                use_cache=use_cache,
-                http_client=server.client(),
+    def engine(self, server, cache_dir=None, api_key="test-key", **options):
+        with patch.dict(os.environ, {"HOPSCOTCH_API_KEY": api_key}), patch(
+            "octotools.engine.hopscotch.OpenAI", server.sdk
+        ), patch("platformdirs.user_cache_dir", return_value=cache_dir):
+            engine = ChatHopscotch(MODEL, use_cache=cache_dir is not None, **options)
+        self.addCleanup(engine.client.close)
+        if engine.use_cache:
+            self.addCleanup(engine.cache.close)
+        return engine
+
+    def test_account_headers_are_explicit_only(self):
+        server = FakeHopscotchServer()
+        with patch.dict(os.environ, OPENAI_ORG_ID="unrelated", OPENAI_PROJECT_ID="unrelated"):
+            self.engine(server).generate("hi")
+            self.engine(server, organization=None, project="project").generate("hi")
+            self.engine(server, organization="org", project=None).generate("hi")
+        headers = [
+            (r.headers.get("OpenAI-Organization"), r.headers.get("OpenAI-Project"))
+            for r in server.requests
+        ]
+        self.assertEqual(headers, [(None, None), (None, "project"), ("org", None)])
+
+    def test_cache_isolates_clients_and_routes(self):
+        for field in ("api_key", "organization", "project", "default_headers", "default_query"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as root:
+                server = FakeHopscotchServer()
+                for value in "ABAB":
+                    server.reply = reply_with("stop", content=value)
+                    setting = {"route": value} if field.startswith("default_") else value
+                    engine = self.engine(server, root, **{field: setting})
+                    self.assertEqual(engine.generate("same prompt"), value)
+                    engine.cache.close()
+                self.assertEqual(len(server.requests), 2)
+
+    def test_cache_keys_hide_request_data(self):
+        with tempfile.TemporaryDirectory() as root:
+            server = FakeHopscotchServer()
+            engine = self.engine(server, root, api_key="private-key")
+            for token in ("private-one", "private-two", "private-one"):
+                engine.generate("private-prompt", extra_headers={"X-Client-Token": token})
+            self.assertEqual(len(server.requests), 2)
+            engine.cache.close()
+            data = b"".join(p.read_bytes() for p in Path(root).rglob("*") if p.is_file())
+            self.assertTrue(b"Paris" in data)
+            for marker in (b"private-", b"X-Client-Token"):
+                self.assertFalse(marker in data, marker)
+
+    def test_custom_client_bypasses_cache(self):
+        server = FakeHopscotchServer()
+        with tempfile.TemporaryDirectory() as root, server.client() as client:
+            self.engine(server, root).generate("hi")
+            custom = self.engine(server, root, http_client=client)
+            custom.generate("hi")
+            custom.generate("hi")
+            self.assertEqual(len(server.requests), 3)
+
+    def test_no_sdk_retries(self):
+        for status in (400, 422, 429, 500, 503):
+            with self.subTest(status=status):
+                server = FakeHopscotchServer(status=status)
+                options = {"max_retries": 2} if status == 503 else {}
+                with self.assertRaises(openai.APIStatusError):
+                    self.engine(server, **options).generate("hi", response_format=Answer)
+                self.assertEqual(len(server.requests), 1)
+                self.assertNotIn("response_format", server.bodies[0])
+
+    def test_unfinished_replies_raise_and_are_not_cached(self):
+        for reason in ("tool_calls", None):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as root:
+                server = FakeHopscotchServer(reply_with(reason, content="partial"))
+                engine = self.engine(server, root)
+                with self.assertRaises(ValueError):
+                    engine.generate("hi")
+                server.reply = None
+                self.assertEqual(engine.generate("hi"), "Paris")
+                self.assertEqual(len(server.requests), 2)
+
+    def test_tool_schema_is_validated_before_caching(self):
+        server = FakeHopscotchServer()
+        with tempfile.TemporaryDirectory() as root:
+            engine = self.engine(server, root)
+            for content in ("Paris", '{"other": "Paris"}'):
+                server.reply = reply_with("stop", content=content)
+                with self.assertRaisesRegex(RuntimeError, "Answer"):
+                    engine.generate("hi", response_format=Answer)
+            server.reply = reply_with("stop", content='{"value": "Paris"}')
+            for _ in range(2):
+                self.assertEqual(engine.generate("hi", response_format=Answer), Answer(value="Paris"))
+            self.assertEqual(len(server.requests), 3)
+            for body in server.bodies:
+                self.assertNotIn("response_format", body)
+                self.assertIn(json.dumps(Answer.model_json_schema()), body["messages"][-1]["content"])
+
+    def test_patch_zoomer_saves_the_selected_regions(self):
+        from PIL import Image
+
+        server = FakeHopscotchServer(reply_with("stop", content='{"analysis":"red","patch":["A","E"]}'))
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            os.environ, HOPSCOTCH_API_KEY="test-key"
+        ), patch("octotools.engine.hopscotch.OpenAI", server.sdk):
+            image = Path(root) / "car.png"
+            Image.new("RGB", (40, 40), "red").save(image)
+            tool = Relevant_Patch_Zoomer_Tool(model_string=MODEL)
+            tool.set_custom_output_dir(root)
+            result = tool.execute(image=str(image), question="What color is the car?")
+            self.assertIsNotNone(result)
+            self.assertEqual(result["analysis"], "red")
+            paths = [Path(item["path"]) for item in result["patches"]]
+            self.assertEqual(
+                [p.name for p in paths],
+                ["car_top-left_zoomed_2x.png", "car_center_zoomed_2x.png"],
             )
+            for path in paths:
+                with Image.open(path) as crop:
+                    crop.verify()
+        self.assertEqual(len(server.requests), 1)
+        self.assertNotIn("response_format", server.bodies[0])
+        parts = server.bodies[0]["messages"][-1]["content"]
+        self.assertEqual(parts[1]["type"], "image_url")
+        self.assertIn("PatchZoomerResponse", parts[-1]["text"])
 
     def test_refusal_with_null_content_returns_refusal_text(self):
         server = FakeHopscotchServer(reply_with("stop", content=None, refusal="I can't help with that."))
@@ -206,31 +329,25 @@ class HopscotchReplyCheckTests(unittest.TestCase):
             with self.subTest(reply=reply("final")), tempfile.TemporaryDirectory() as cache_dir:
                 first = FakeHopscotchServer(reply)
                 try:
-                    self.engine(first, use_cache=True, cache_dir=cache_dir).generate("hi")
+                    self.engine(first, cache_dir).generate("hi")
                 except (openai.LengthFinishReasonError, openai.ContentFilterFinishReasonError):
                     pass
                 second = FakeHopscotchServer()
-                engine = self.engine(second, use_cache=True, cache_dir=cache_dir)
+                engine = self.engine(second, cache_dir)
                 self.assertEqual(engine.generate("hi"), "Paris")
                 self.assertEqual(len(second.requests), 1)
 
         with tempfile.TemporaryDirectory() as cache_dir:
             first = FakeHopscotchServer()
-            self.assertEqual(self.engine(first, use_cache=True, cache_dir=cache_dir).generate("hi"), "Paris")
+            self.assertEqual(self.engine(first, cache_dir).generate("hi"), "Paris")
             second = FakeHopscotchServer()
-            engine = self.engine(second, use_cache=True, cache_dir=cache_dir)
+            engine = self.engine(second, cache_dir)
             self.assertEqual(engine.generate("hi"), "Paris")
             self.assertEqual(second.requests, [])
 
 
 class HopscotchSolverTests(unittest.TestCase):
     def solve(self, server):
-        def make_engine(model_string, **kwargs):
-            return ChatHopscotch(
-                model_string=model_string, http_client=server.client(),
-                is_multimodal=kwargs.get("is_multimodal", False),
-            )
-
         tool_dir = str(Path(search_tool.__file__).parent)
         http_response = Mock(status_code=200)
         http_response.json.return_value = {"results": [{
@@ -242,12 +359,12 @@ class HopscotchSolverTests(unittest.TestCase):
             sys.modules, {"tools.keenable_search.tool": search_tool}
         ), patch(
             "octotools.models.initializer.os.walk", return_value=[(tool_dir, [], ["tool.py"])]
-        ), patch("octotools.models.planner.create_llm_engine", side_effect=make_engine), patch(
-            "octotools.models.executor.create_llm_engine", side_effect=make_engine
-        ), patch.object(search_tool.requests, "post", return_value=http_response) as post:
+        ), patch("octotools.engine.hopscotch.OpenAI", server.sdk), patch.object(
+            search_tool.requests, "post", return_value=http_response
+        ) as post:
             os.environ.pop("KEENABLE_API_KEY", None)
             solver = construct_solver(
-                llm_engine_name="hopscotch/z-ai/glm-5.3", enabled_tools=[TOOL],
+                llm_engine_name=MODEL, enabled_tools=[TOOL],
                 root_cache_dir=cache_dir, max_steps=2, verbose=False,
             )
             return solver.solve("What is the capital of France?"), post
