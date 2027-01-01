@@ -116,6 +116,7 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 | Xindu | Use an image-capable model with the `xindu/` prefix. | `xindu/gpt-6.3-astra`, `xindu/claude-opus-5-6` | [Get an API key](https://xindu.xyz) |
 | Voight | Any Voight model that takes images, via `voight/provider/model-name` (e.g., `voight/qwen/qwen4-35b-a3b`). | Any Voight chat model (e.g., `voight/qwen/qwen3.8-27b`). | [Voight Models](https://voight.xyz/models) |
 | AI API (aiapi.network) | Any AI API model that takes images, via `aiapi-network/model-name` (e.g., `aiapi-network/glm-5.3-flash`). | Any AI API chat model (e.g., `aiapi-network/deepseek-v4.1-flash`). | [AI API Models](https://aiapi.network/models) |
+| Hopscotch | Any Hopscotch model that takes images, via `hopscotch/provider/model`. | Any Hopscotch chat model (e.g., `hopscotch/z-ai/glm-5.3`). | [Hopscotch Docs](https://docs.hopscotchlabs.ai/integrations/overview) |
 | Ollama | Any model supported by Ollama, such as `DeepSeek-R1`, `Qwen 3`, `Llama 3.3`, `Gemma 3`, and other models. | Any model supported by Ollama, such as `Qwen 2.5‑VL`. | [Ollama Models](https://ollama.ai/library) |
 
 
@@ -128,6 +129,8 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 > For Voight, set `VOIGHT_API_KEY` (optional `VOIGHT_API_BASE`) and use the prefix `voight/`, for example, `voight/qwen/qwen3.8-27b`. The model list is public at `https://gateway.voight.xyz/v1/models`.
 >
 > For AI API (aiapi.network), set `AI_API_KEY` (optional `AIAPI_NETWORK_API_BASE`) and use the prefix `aiapi-network/`, for example, `aiapi-network/deepseek-v4.1-flash`. Create a key at https://aiapi.network/keys.
+>
+> For Hopscotch, set `HOPSCOTCH_API_KEY` (optional `HOPSCOTCH_API_BASE`) and use `hopscotch/<provider>/<model>`. Create a key at https://platform.hopscotchlabs.ai/keys.
 
 ## Installation
 
@@ -168,6 +171,8 @@ VOIGHT_API_KEY=<your-api-key-here> # If you want to use Voight models
 VOIGHT_API_BASE=https://gateway.voight.xyz/v1 # Optional custom Voight base URL
 AI_API_KEY=<your-api-key-here> # If you want to use AI API (aiapi.network) models
 AIAPI_NETWORK_API_BASE=https://api.aiapi.network/v1 # Optional custom AI API (aiapi.network) base URL
+HOPSCOTCH_API_KEY=<your-api-key-here> # If you want to use Hopscotch LLMs
+HOPSCOTCH_API_BASE=https://api.hopscotchlabs.ai/v1 # Optional custom Hopscotch base URL
 ANTHROPIC_API_KEY=<your-api-key-here> # If you want to use Anthropic LLM
 TOGETHER_API_KEY=<your-api-key-here> # If you want to use TogetherAI LLM
 DEEPSEEK_API_KEY=<your-api-key-here> # If you want to use DeepSeek LLM
