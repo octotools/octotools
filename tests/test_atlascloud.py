@@ -251,6 +251,24 @@ class AtlasStructuredFallbackTests(unittest.TestCase):
             return ChatAtlasCloud(model_string="atlascloud/m",
                                   http_client=httpx.Client(transport=httpx.MockTransport(server)))
 
+    def test_only_stop_can_supply_text_or_a_parsed_answer(self):
+        for reason in ("tool_calls", "function_call", None, "unknown"):
+            for fmt in (None, Answer):
+                with self.subTest(reason=reason, fmt=fmt):
+                    server = ScriptedAtlasServer([(reason, {"content": '{"value":"partial"}'})])
+                    with self.assertRaisesRegex(ValueError, "finish_reason"):
+                        self.engine(server).generate("q", response_format=fmt)
+                    self.assertEqual(len(server.bodies), 1)
+
+    def test_plain_text_preserves_sdk_finish_errors(self):
+        for reason, error in (("length", openai.LengthFinishReasonError),
+                              ("content_filter", openai.ContentFilterFinishReasonError)):
+            with self.subTest(reason=reason):
+                server = ScriptedAtlasServer([(reason, {"content": "partial"})])
+                with self.assertRaises(error):
+                    self.engine(server).generate("q")
+                self.assertEqual(len(server.bodies), 1)
+
     def test_invalid_max_tokens_is_raised_once_and_keeps_structured_output(self):
         server = ScriptedAtlasServer([400, OK_JSON], structured_in_catalog=True)
         engine = self.engine(server)

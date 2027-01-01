@@ -260,7 +260,7 @@ class MartLLMSecondReviewRegressions(unittest.TestCase):
             self.assertEqual(len(server.chat_bodies()), requests)  # second was a cache hit
             llm.cache.close()
 
-    def test_a_text_entry_from_an_earlier_revision_is_parsed_on_a_hit(self):
+    def test_cached_text_is_parsed_on_a_hit(self):
         with tempfile.TemporaryDirectory() as cache_dir:
             server = FakeMartLLM()
             llm = self._cached_engine(cache_dir, server)
@@ -269,6 +269,54 @@ class MartLLMSecondReviewRegressions(unittest.TestCase):
             self.assertEqual(llm.generate("q", response_format=Answer), Answer(value="old"))
             self.assertEqual(server.chat_bodies(), [])
             llm.cache.close()
+
+
+class MartLLMFinishTests(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("platformdirs.user_cache_dir", return_value=root))
+
+    def test_unfinished_reply_is_not_returned_or_cached(self):
+        for reason in ("tool_calls", None):
+            for fmt in (None, Answer):
+                with self.subTest(reason=reason, fmt=fmt):
+                    server = FakeMartLLM(finish_reason=reason)
+                    llm = engine(server, use_cache=True)
+                    prompt = f"question {reason}"
+                    with llm.cache:
+                        before = len(llm.cache)
+                        with self.assertRaisesRegex(ValueError, "finish_reason"):
+                            llm.generate(prompt, response_format=fmt)
+                        self.assertEqual(len(server.chat_bodies()), 1)
+                        self.assertEqual(len(llm.cache), before)
+                        server.finish_reason = "stop"
+                        expected = Answer(value="v") if fmt else "plain"
+                        for _ in range(2):
+                            self.assertEqual(llm.generate(prompt, response_format=fmt), expected)
+                        self.assertEqual(len(server.chat_bodies()), 2)
+
+    def test_schema_fallback_cannot_turn_intermediate_json_into_an_answer(self):
+        server = FakeMartLLM(supported_parameters=["max_tokens"], reject_format=True,
+                             text_answer='{"value":"partial"}', finish_reason="tool_calls")
+        llm = engine(server, use_cache=True)
+        with llm.cache:
+            with self.assertRaisesRegex(ValueError, "finish_reason"):
+                llm.generate("q", response_format=Answer)
+            self.assertEqual(["response_format" in body for body in server.chat_bodies()], [True, False])
+            self.assertEqual(len(llm.cache), 0)
+
+    def test_cache_from_before_finish_checks_is_not_reused(self):
+        server = FakeMartLLM()
+        llm = engine(server, use_cache=True)
+        with llm.cache:
+            key = json.loads(llm._cache_key(llm.system_prompt, "q", 0, 4000, 0.99, None, {}))
+            key.pop("cache_version", None)
+            old_key = json.dumps(key, sort_keys=True)
+            llm._save_cache(old_key, {"text": "partial"})
+            self.assertEqual(llm.generate("q"), "plain")
+            self.assertEqual(llm.generate("q"), "plain")
+            self.assertEqual(len(server.chat_bodies()), 1)
+            self.assertIn(old_key, llm.cache)
 
 
 if __name__ == "__main__":

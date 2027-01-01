@@ -76,6 +76,8 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
             schema = response_format
         return json.dumps(
             {
+                # Older cache entries may contain unfinished replies with no finish reason.
+                "cache_version": 2,
                 "base_url": self.base_url,
                 "model": self.model_string,
                 "system": sys_prompt,
@@ -143,12 +145,28 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
         else:
             # Text fallback (also used for non-Pydantic formats, which callers
             # parse themselves): plain completion without response_format.
-            result = self.client.chat.completions.create(**params).choices[0].message.content
+            completion = self.client.chat.completions.create(**params)
+            result = self._completed_message(completion).content
             to_cache = {"text": result}
 
         if self.use_cache and result is not None:
             self._save_cache(cache_key, to_cache)
         return result
+
+    @staticmethod
+    def _completed_message(completion):
+        """Only a normal stop can supply a final text or structured answer."""
+        if not completion.choices:
+            raise ValueError("Chat completion returned no choices.")
+        choice = completion.choices[0]
+        reason = getattr(choice, "finish_reason", None)
+        if reason == "length":
+            raise openai.LengthFinishReasonError(completion=completion)
+        if reason == "content_filter":
+            raise openai.ContentFilterFinishReasonError()
+        if reason != "stop":
+            raise ValueError(f"Incomplete chat completion (finish_reason={reason!r}).")
+        return choice.message
 
     def _try_parse(self, params, response_format):
         """Structured output via ``parse``.
@@ -168,7 +186,7 @@ class ChatAtlasCloud(EngineLM, CachedEngine):
                 raise
             self._structured_unsupported = True
             return None
-        message = response.choices[0].message
+        message = self._completed_message(response)
         if message.refusal:
             return message.refusal
         if message.parsed is None:
