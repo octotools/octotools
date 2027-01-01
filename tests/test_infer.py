@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import json
 import os
@@ -54,10 +55,20 @@ class FakeInfer:
         return [r for r in self.requests if r.method == "POST"]
 
 
+@contextlib.contextmanager
+def default_env(env):
+    """``env`` set, and no ``INFER_API_BASE`` from the caller's shell."""
+    with patch.dict(os.environ, env):
+        os.environ.pop("INFER_API_BASE", None)
+        if "INFER_API_BASE" in env:
+            os.environ["INFER_API_BASE"] = env["INFER_API_BASE"]
+        yield
+
+
 def engine(server, env=None, **kwargs):
     """An engine whose SDK client talks to ``server``, as if it had made its own httpx client."""
     sdk = functools.partial(openai.OpenAI, http_client=server.client())
-    with patch.dict(os.environ, {"INFER_API_KEY": "k", **(env or {})}), patch(
+    with default_env({"INFER_API_KEY": "k", **(env or {})}), patch(
         "octotools.engine.infer.OpenAI", sdk if "http_client" not in kwargs else openai.OpenAI
     ):
         return ChatInfer(MODEL, **kwargs)
@@ -68,7 +79,7 @@ class InferEngineTests(unittest.TestCase):
         # Model names inside the id must not send it to the OpenAI, Anthropic or Grok engines.
         for model_id in (MODEL, "infer/gpt-6.3-astra:low-cost", "infer/claude-sonnet-5-6:official",
                          "infer/gemini-3.8-flash:balanced"):
-            with self.subTest(model_id=model_id), patch.dict(os.environ, {"INFER_API_KEY": "k"}):
+            with self.subTest(model_id=model_id), default_env({"INFER_API_KEY": "k"}):
                 llm = create_llm_engine(model_id)
                 self.assertIsInstance(llm, ChatInfer)
                 self.assertEqual(llm.model_string, model_id)
@@ -79,6 +90,18 @@ class InferEngineTests(unittest.TestCase):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "other"}, clear=True):
             with self.assertRaisesRegex(ValueError, "INFER_API_KEY"):
                 ChatInfer(MODEL)
+
+    def test_blank_key_is_reported(self):
+        for key in ("", "   ", "\n"):
+            with self.subTest(key=key), patch.dict(os.environ, {"INFER_API_KEY": key}):
+                with self.assertRaisesRegex(ValueError, "INFER_API_KEY"):
+                    ChatInfer(MODEL)
+
+    def test_key_is_stripped(self):
+        server = FakeInfer()
+        engine(server, env={"INFER_API_KEY": "  k\n"}).generate("q")
+        (request,) = server.chat_requests()
+        self.assertEqual(request.headers.get_list("authorization"), ["Bearer k"])
 
     def test_base_url_override(self):
         with patch.dict(os.environ, {"INFER_API_KEY": "k", "INFER_API_BASE": "http://localhost:9/v1"}):

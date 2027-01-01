@@ -111,14 +111,26 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 | Atlas Cloud | Any Atlas Cloud LLM via `atlascloud/provider/model-name` (e.g., `atlascloud/google/gemini-3.5-flash`). | Same as multi-modal column. | [Atlas Cloud Models](https://api.atlascloud.ai/api/v1/models) |
 | MartLLM | Any MartLLM chat model via `martllm/provider/model-name` (e.g., `martllm/deepseek/deepseek-v3.1`). | Any MartLLM model that takes images (e.g., `martllm/google/gemini-3.7-flash`). | [MartLLM Models](https://martllm.com/models?ref=agent:octotools) |
 | TrustedRouter | Any TrustedRouter chat model that takes images, via `trustedrouter/provider/model-name` (e.g., `trustedrouter/google/gemini-3.8-flash`). | Any TrustedRouter chat model (e.g., `trustedrouter/deepseek/deepseek-v4-flash`). | [TrustedRouter Models](https://trustedrouter.com/models?utm_source=octotools) |
-| Infer | Infer routes that take images via `infer/<model>:<route>`; today those are the `official` routes (e.g., `infer/grok-4.7:official`). | Any Infer chat model via `infer/<model>:<route>`, where the route is `low-cost`, `balanced`, `stable` or `official` (e.g., `infer/grok-4.7:low-cost`). | [Infer Models](https://infer.flow7.org/models) |
-| Hopscotch | Any Hopscotch model via `hopscotch/provider/model` (e.g., `hopscotch/z-ai/glm-5.3`). | Same as multi-modal column. | [Hopscotch Docs](https://docs.hopscotchlabs.ai/integrations/overview) |
+| Infer | Infer routes that take images via `infer/<model>:<route>`: check that the route's `runtime.vision` is `true` in the [public catalog](https://infer.flow7.org/api/public/catalog) (e.g., `infer/grok-4.7:official`). | Any Infer chat model via `infer/<model>:<route>`, where the route is `low-cost`, `balanced`, `stable` or `official` (e.g., `infer/grok-4.7:low-cost`). | [Infer Models](https://infer.flow7.org/models) |
+| AIGROW | Any AIGROW LLM via `aigrow/model-name` (e.g., `aigrow/claude-haiku-5.5`). | Same as multi-modal column. | [AIGROW Models](https://aigrow.gg/v1/models) |
+| Xindu | Use an image-capable model with the `xindu/` prefix. | `xindu/gpt-6.3-astra`, `xindu/claude-opus-5-6` | [Get an API key](https://xindu.xyz) |
+| Voight | Any Voight model that takes images, via `voight/provider/model-name` (e.g., `voight/qwen/qwen4-35b-a3b`). | Any Voight chat model (e.g., `voight/qwen/qwen3.8-27b`). | [Voight Models](https://voight.xyz/models) |
+| AI API (aiapi.network) | Any AI API model that takes images, via `aiapi-network/model-name` (e.g., `aiapi-network/glm-5.3-flash`). | Any AI API chat model (e.g., `aiapi-network/deepseek-v4.1-flash`). | [AI API Models](https://aiapi.network/models) |
+| Hopscotch | Any Hopscotch model that takes images, via `hopscotch/provider/model`. | Any Hopscotch chat model (e.g., `hopscotch/z-ai/glm-5.3`). | [Hopscotch Docs](https://docs.hopscotchlabs.ai/integrations/overview) |
 | Ollama | Any model supported by Ollama, such as `DeepSeek-R1`, `Qwen 3`, `Llama 3.3`, `Gemma 3`, and other models. | Any model supported by Ollama, such as `Qwen 2.5‑VL`. | [Ollama Models](https://ollama.ai/library) |
 
 
-> Note: If you are using TogetherAI models, please ensure have the prefix 'together-' in the model string, for example, `together-meta-llama/Llama-4-Scout-17B-16E-Instruct`. For VLLM models, use the prefix 'vllm-', for example, `vllm-meta-llama/Llama-4-Scout-17B-16E-Instruct`. For LiteLLM, use the prefix 'litellm-', for example, `litellm-gpt-4o` or `litellm-claude-3-sonnet-20240229`. For Ollama, use the prefix 'ollama-', for example, `ollama-qwen3:latest`. For Forge, use the prefix 'forge/', for example, `forge/OpenAI/gpt-4o-mini`, and set `FORGE_API_KEY` (optional `FORGE_API_BASE`). For Atlas Cloud, use the prefix `atlascloud/`, for example, `atlascloud/google/gemini-3.5-flash`, and set `ATLASCLOUD_API_KEY` (optional `ATLASCLOUD_API_BASE`). For MartLLM, use the prefix `martllm/`, for example, `martllm/deepseek/deepseek-v3.1`, and set `MARTLLM_API_KEY` (optional `MARTLLM_API_BASE`). For TrustedRouter, use the prefix `trustedrouter/`, for example, `trustedrouter/deepseek/deepseek-v4-flash`, and set `TRUSTEDROUTER_API_KEY` (optional `TRUSTEDROUTER_API_BASE`). For Hopscotch, use the prefix `hopscotch/`, for example, `hopscotch/z-ai/glm-5.3`, and set `HOPSCOTCH_API_KEY` (optional `HOPSCOTCH_API_BASE`). For other custom engines, you can edit the [factory.py](https://github.com/OctoTools/OctoTools/blob/main/octotools/engine/factory.py) file and add its interface file to add support for your engine. Your pull request will be warmly welcomed!
+> Note: If you are using TogetherAI models, please ensure have the prefix 'together-' in the model string, for example, `together-meta-llama/Llama-4-Scout-17B-16E-Instruct`. For VLLM models, use the prefix 'vllm-', for example, `vllm-meta-llama/Llama-4-Scout-17B-16E-Instruct`. For LiteLLM, use the prefix 'litellm-', for example, `litellm-gpt-4o` or `litellm-claude-3-sonnet-20240229`. For Ollama, use the prefix 'ollama-', for example, `ollama-qwen3:latest`. For Forge, use the prefix 'forge/', for example, `forge/OpenAI/gpt-4o-mini`, and set `FORGE_API_KEY` (optional `FORGE_API_BASE`). For Atlas Cloud, use the prefix `atlascloud/`, for example, `atlascloud/google/gemini-3.5-flash`, and set `ATLASCLOUD_API_KEY` (optional `ATLASCLOUD_API_BASE`). For MartLLM, use the prefix `martllm/`, for example, `martllm/deepseek/deepseek-v3.1`, and set `MARTLLM_API_KEY` (optional `MARTLLM_API_BASE`). For TrustedRouter, use the prefix `trustedrouter/`, for example, `trustedrouter/deepseek/deepseek-v4-flash`, and set `TRUSTEDROUTER_API_KEY` (optional `TRUSTEDROUTER_API_BASE`). For AIGROW, use the prefix `aigrow/`, for example, `aigrow/claude-haiku-5.5`, and set `AIGROW_API_KEY`. For other custom engines, you can edit the [factory.py](https://github.com/OctoTools/OctoTools/blob/main/octotools/engine/factory.py) file and add its interface file to add support for your engine. Your pull request will be warmly welcomed!
 
 > For Infer, use its model ids as written, for example `infer/grok-4.7:low-cost`, and set `INFER_API_KEY` (optional `INFER_API_BASE`).
+
+> For Xindu, set `XINDU_API_KEY` and pass `xindu/<model-id>` as the engine name. To see the models available to your key, call `GET https://xindu.xyz/v1/models` with Bearer authentication. The engine uses the Responses API for `gpt-6.3-astra` and Chat Completions for other IDs.
+>
+> For Voight, set `VOIGHT_API_KEY` (optional `VOIGHT_API_BASE`) and use the prefix `voight/`, for example, `voight/qwen/qwen3.8-27b`. The model list is public at `https://gateway.voight.xyz/v1/models`.
+>
+> For AI API (aiapi.network), set `AI_API_KEY` (optional `AIAPI_NETWORK_API_BASE`) and use the prefix `aiapi-network/`, for example, `aiapi-network/deepseek-v4.1-flash`. Create a key at https://aiapi.network/keys.
+>
+> For Hopscotch, set `HOPSCOTCH_API_KEY` (optional `HOPSCOTCH_API_BASE`) and use `hopscotch/<provider>/<model>`. Create a key at https://platform.hopscotchlabs.ai/keys.
 
 ## Installation
 
@@ -152,6 +164,13 @@ TRUSTEDROUTER_API_KEY=<your-api-key-here> # If you want to use TrustedRouter LLM
 TRUSTEDROUTER_API_BASE=https://api.trustedrouter.com/v1 # Optional custom TrustedRouter base URL
 INFER_API_KEY=<your-api-key-here> # If you want to use Infer LLMs
 INFER_API_BASE=https://infer.flow7.org/v1 # Optional custom Infer base URL
+AIGROW_API_KEY=<your-api-key-here> # If you want to use AIGROW LLMs
+XINDU_API_KEY=<your-api-key-here> # If you want to use Xindu models
+XINDU_API_BASE=https://xindu.xyz/v1 # Optional custom Xindu base URL
+VOIGHT_API_KEY=<your-api-key-here> # If you want to use Voight models
+VOIGHT_API_BASE=https://gateway.voight.xyz/v1 # Optional custom Voight base URL
+AI_API_KEY=<your-api-key-here> # If you want to use AI API (aiapi.network) models
+AIAPI_NETWORK_API_BASE=https://api.aiapi.network/v1 # Optional custom AI API (aiapi.network) base URL
 HOPSCOTCH_API_KEY=<your-api-key-here> # If you want to use Hopscotch LLMs
 HOPSCOTCH_API_BASE=https://api.hopscotchlabs.ai/v1 # Optional custom Hopscotch base URL
 ANTHROPIC_API_KEY=<your-api-key-here> # If you want to use Anthropic LLM

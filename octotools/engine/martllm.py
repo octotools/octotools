@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 
-import openai
 import platformdirs
 from openai import OpenAI
 from pydantic import ValidationError
@@ -155,10 +154,8 @@ class ChatMartLLM(ChatAtlasCloud):
         Fresh and cached replies go through the same steps: a text reply for a
         Pydantic format that is wholly JSON matching the model comes back as that
         model (and is cached as the model), anything else as text. Nothing that
-        is unusable (a refusal, a null or blank content) is ever cached, and a
-        reply cut at ``max_tokens`` or stopped by the content filter raises, so
-        partial text never becomes the solver's answer. No call here sends a
-        second generation request.
+        is unusable (a refusal, a null or blank content) is ever cached.
+        An unfinished reply raises without triggering another request.
         """
         if isinstance(content, list):
             if not self.is_multimodal:
@@ -223,12 +220,7 @@ class ChatMartLLM(ChatAtlasCloud):
         caller doing ``result.strip()`` gets a string, and neither is cached.
         """
         completion = self.client.chat.completions.create(**params)
-        choice = completion.choices[0]
-        if choice.finish_reason == "length":
-            raise openai.LengthFinishReasonError(completion=completion)
-        if choice.finish_reason == "content_filter":
-            raise openai.ContentFilterFinishReasonError()
-        message = choice.message
+        message = self._completed_message(completion)
         if getattr(message, "refusal", None):
             return message.refusal, False
         text = message.content or ""
