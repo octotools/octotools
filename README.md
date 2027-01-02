@@ -117,6 +117,7 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 | Voight | Any Voight model that takes images, via `voight/provider/model-name` (e.g., `voight/qwen/qwen4-35b-a3b`). | Any Voight chat model (e.g., `voight/qwen/qwen3.8-27b`). | [Voight Models](https://voight.xyz/models) |
 | AI API (aiapi.network) | Any AI API model that takes images, via `aiapi-network/model-name` (e.g., `aiapi-network/glm-5.3-flash`). | Any AI API chat model (e.g., `aiapi-network/deepseek-v4.1-flash`). | [AI API Models](https://aiapi.network/models) |
 | Hopscotch | Any Hopscotch model that takes images, via `hopscotch/provider/model`. | Any Hopscotch chat model (e.g., `hopscotch/z-ai/glm-5.3`). | [Hopscotch Docs](https://docs.hopscotchlabs.ai/integrations/overview) |
+| BF16.ai | Any vision-capable BF16.ai chat model via `bf16/provider/model-name` (e.g., `bf16/deepseek/deepseek-v4.1-flash-uncensored`, `bf16/zai-org/glm-5.4-uncensored`, or `bf16/auto`). | Any BF16.ai chat model, including text-only models (e.g., `bf16/zai-org/glm-5.3-uncensored`). | [BF16.ai Models](https://bf16.ai/models) |
 | Ollama | Any model supported by Ollama, such as `DeepSeek-R1`, `Qwen 3`, `Llama 3.3`, `Gemma 3`, and other models. | Any model supported by Ollama, such as `Qwen 2.5‑VL`. | [Ollama Models](https://ollama.ai/library) |
 
 
@@ -131,6 +132,8 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 > For AI API (aiapi.network), set `AI_API_KEY` (optional `AIAPI_NETWORK_API_BASE`) and use the prefix `aiapi-network/`, for example, `aiapi-network/deepseek-v4.1-flash`. Create a key at https://aiapi.network/keys.
 >
 > For Hopscotch, set `HOPSCOTCH_API_KEY` (optional `HOPSCOTCH_API_BASE`) and use `hopscotch/<provider>/<model>`. Create a key at https://platform.hopscotchlabs.ai/keys.
+>
+> For BF16.ai, set `BF16_API_KEY` (optional `BF16_API_BASE`) and use the prefix `bf16/`, for example, `bf16/deepseek/deepseek-v4.1-flash-uncensored` or `bf16/auto`. The public model list is at `https://api.bf16.ai/v1/models`, and API key setup is documented at https://bf16.ai/docs/api-keys.
 
 ## Installation
 
@@ -173,6 +176,8 @@ AI_API_KEY=<your-api-key-here> # If you want to use AI API (aiapi.network) model
 AIAPI_NETWORK_API_BASE=https://api.aiapi.network/v1 # Optional custom AI API (aiapi.network) base URL
 HOPSCOTCH_API_KEY=<your-api-key-here> # If you want to use Hopscotch LLMs
 HOPSCOTCH_API_BASE=https://api.hopscotchlabs.ai/v1 # Optional custom Hopscotch base URL
+BF16_API_KEY=<your-api-key-here> # If you want to use BF16.ai LLMs
+BF16_API_BASE=https://api.bf16.ai/v1 # Optional custom BF16.ai base URL
 ANTHROPIC_API_KEY=<your-api-key-here> # If you want to use Anthropic LLM
 TOGETHER_API_KEY=<your-api-key-here> # If you want to use TogetherAI LLM
 DEEPSEEK_API_KEY=<your-api-key-here> # If you want to use DeepSeek LLM
