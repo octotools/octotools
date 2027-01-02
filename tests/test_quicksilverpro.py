@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from octotools.engine.factory import create_llm_engine
 from octotools.engine.quicksilverpro import QUICKSILVERPRO_DEFAULT_BASE_URL, ChatQuickSilverPro
+from octotools.models.planner import Planner
 
 
 MODEL = "deepseek-v4.1-flash-1214"
@@ -24,7 +25,8 @@ class Answer(BaseModel):
 class FakeQuickSilverPro:
     """httpx transport standing in for api.quicksilverpro.io (no network)."""
 
-    def __init__(self, format_error=None, text_answer="plain"):
+    def __init__(self, format_error=None, text_answer="plain", status=200):
+        self.status = status
         self.format_error = format_error
         self.text_answer = text_answer
         self.requests = []
@@ -35,6 +37,8 @@ class FakeQuickSilverPro:
     def __call__(self, request):
         self.requests.append(request)
         body = json.loads(request.content)
+        if self.status != 200:
+            return httpx.Response(self.status, json={"error": {"message": "unavailable"}})
         if body.get("response_format") and self.format_error:
             return httpx.Response(400, json={"error": {"message": self.format_error, "type": "invalid_request_error"}})
         content = json.dumps({"value": "v"}) if body.get("response_format") else self.text_answer
@@ -54,13 +58,13 @@ def quicksilverpro_env(**env):
         yield
 
 
-def engine(server, **kwargs):
+def engine(server, model=MODEL, **kwargs):
     """An engine whose SDK client talks to ``server``, as if it had made its own httpx client."""
     sdk = functools.partial(openai.OpenAI, http_client=server.client())
     with quicksilverpro_env(OPENAI_ORG_ID="org-x", OPENAI_PROJECT_ID="proj-x"), patch(
         "octotools.engine.quicksilverpro.OpenAI", sdk
     ):
-        return ChatQuickSilverPro(f"quicksilverpro/{MODEL}", **kwargs)
+        return ChatQuickSilverPro(f"quicksilverpro/{model}", **kwargs)
 
 
 class QuickSilverProEngineTests(unittest.TestCase):
@@ -82,6 +86,47 @@ class QuickSilverProEngineTests(unittest.TestCase):
     def test_base_url_override(self):
         with quicksilverpro_env(QUICKSILVERPRO_API_BASE="http://localhost:9/v1"):
             self.assertEqual(ChatQuickSilverPro(f"quicksilverpro/{MODEL}").base_url, "http://localhost:9/v1")
+
+    def test_model_id_and_base_url_are_trimmed(self):
+        for base, expected in (
+            ("  http://localhost:9/v1 ", "http://localhost:9/v1"),
+            ("   ", QUICKSILVERPRO_DEFAULT_BASE_URL),
+        ):
+            with self.subTest(base=base), quicksilverpro_env(QUICKSILVERPRO_API_BASE=base):
+                llm = create_llm_engine(f"quicksilverpro/ {MODEL} ")
+                self.assertEqual((llm.model_string, llm.base_url), (MODEL, expected))
+
+    def test_empty_model_id_is_refused(self):
+        for model_string in ("quicksilverpro/", "quicksilverpro/  "):
+            with self.subTest(model_string=model_string), quicksilverpro_env():
+                with self.assertRaisesRegex(ValueError, "model id"):
+                    create_llm_engine(model_string)
+
+    def test_a_503_is_one_request_whatever_max_retries_says(self):
+        for max_retries in (0, 2):
+            with self.subTest(max_retries=max_retries):
+                server = FakeQuickSilverPro(status=503)
+                with self.assertRaises(openai.InternalServerError):
+                    engine(server, max_retries=max_retries).generate("q")
+                self.assertEqual(len(server.requests), 1)
+
+    def test_claude_structured_call_is_refused_before_any_request(self):
+        server = FakeQuickSilverPro()
+        llm = engine(server, model="claude-opus-5-5")
+        with self.assertRaisesRegex(ValueError, "claude-opus-5-5 does not enforce a JSON schema"):
+            llm.generate("q", response_format=Answer)
+        self.assertEqual(server.requests, [])
+        self.assertEqual(llm.generate("q"), "plain")
+        self.assertEqual(len(server.requests), 1)
+
+    def test_solver_planner_reports_claude_as_unsupported(self):
+        server = FakeQuickSilverPro(text_answer="Ordinary prose.")
+        sdk = functools.partial(openai.OpenAI, http_client=server.client())
+        with quicksilverpro_env(), patch("octotools.engine.quicksilverpro.OpenAI", sdk):
+            planner = Planner("quicksilverpro/claude-opus-5-5")
+        with self.assertRaisesRegex(ValueError, "the Solver needs those"):
+            planner.analyze_query("What is the capital of France?", None)
+        self.assertEqual(server.requests, [])
 
     def test_plain_request(self):
         server = FakeQuickSilverPro()

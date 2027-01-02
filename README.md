@@ -118,7 +118,7 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 | AI API (aiapi.network) | Any AI API model that takes images, via `aiapi-network/model-name` (e.g., `aiapi-network/glm-5.3-flash`). | Any AI API chat model (e.g., `aiapi-network/deepseek-v4.1-flash`). | [AI API Models](https://aiapi.network/models) |
 | Hopscotch | Any Hopscotch model that takes images, via `hopscotch/provider/model`. | Any Hopscotch chat model (e.g., `hopscotch/z-ai/glm-5.3`). | [Hopscotch Docs](https://docs.hopscotchlabs.ai/integrations/overview) |
 | BF16.ai | Any vision-capable BF16.ai chat model via `bf16/provider/model-name` (e.g., `bf16/deepseek/deepseek-v4.1-flash-uncensored`, `bf16/zai-org/glm-5.4-uncensored`, or `bf16/auto`). | Any BF16.ai chat model, including text-only models (e.g., `bf16/zai-org/glm-5.3-uncensored`). | [BF16.ai Models](https://bf16.ai/models) |
-| QuickSilver Pro | Any QuickSilver Pro model that takes images, via `quicksilverpro/model-name` (e.g., `quicksilverpro/qwen4-35b-a3b`). | Any QuickSilver Pro chat model (e.g., `quicksilverpro/deepseek-v4.1-flash-1214`). | [QuickSilver Pro Models](https://quicksilverpro.io/models/) |
+| QuickSilver Pro | A QuickSilver Pro model that takes images and supports JSON Schema, via `quicksilverpro/model-name` (e.g., `quicksilverpro/qwen4-max`). Not Claude, see the note below. | A QuickSilver Pro chat model that supports JSON Schema (e.g., `quicksilverpro/glm-5.4`). Not Claude. | [QuickSilver Pro Models](https://quicksilverpro.io/models/) |
 | Ollama | Any model supported by Ollama, such as `DeepSeek-R1`, `Qwen 3`, `Llama 3.3`, `Gemma 3`, and other models. | Any model supported by Ollama, such as `Qwen 2.5‑VL`. | [Ollama Models](https://ollama.ai/library) |
 
 
@@ -136,7 +136,7 @@ We support a broad range of LLM engines, including GPT-4o, Claude 3.5 Sonnet, Ge
 >
 > For BF16.ai, set `BF16_API_KEY` (optional `BF16_API_BASE`) and use the prefix `bf16/`, for example, `bf16/deepseek/deepseek-v4.1-flash-uncensored` or `bf16/auto`. The public model list is at `https://api.bf16.ai/v1/models`, and API key setup is documented at https://bf16.ai/docs/api-keys.
 >
-> For QuickSilver Pro, a paid API, set `QUICKSILVERPRO_API_KEY` (optional `QUICKSILVERPRO_API_BASE`) and use the prefix `quicksilverpro/`, for example, `quicksilverpro/deepseek-v4.1-flash-1214`. Create a key at https://quicksilverpro.io/dashboard/.
+> For QuickSilver Pro, a paid API, set `QUICKSILVERPRO_API_KEY` (optional `QUICKSILVERPRO_API_BASE`) and use the prefix `quicksilverpro/`, for example, `quicksilverpro/glm-5.4`. Create a key at https://quicksilverpro.io/dashboard/. The Solver needs JSON Schema output. The [model docs](https://quicksilverpro.io/docs/models/) state strict JSON Schema for `qwen4-max`, `glm-5.4`, `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`. Claude models do not enforce a schema there, so the Solver does not support them through this engine: a structured call raises an error before any request is sent.
 
 ## Installation
 
